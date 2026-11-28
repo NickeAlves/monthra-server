@@ -1,0 +1,4684 @@
+openapi: 3.1.0
+info:
+  title: Monthra API
+  version: 0.16.0
+  description: |
+    Personal finance API: expenses, income, investments and Open Finance connections.
+
+    Errors use problem details (RFC 9457, `application/problem+json`). `title` and `detail`
+    are translated (pt-BR, es-ES, en-US) from `Accept-Language` or, on authenticated routes,
+    from the caller's stored locale (`PATCH /api/v1/me/preferences`); `Content-Language` says
+    which. `code` is stable and machine-readable.
+
+    ## Browser clients (CORS and CSRF)
+
+    - Only the origins in `CORS_ALLOWED_ORIGINS` may call the API from a browser, with
+      credentials. The web app and the API must be on the same site, because the auth
+      cookies are `SameSite=Strict`.
+    - Every mutating request (`POST`, `PUT`, `PATCH`, `DELETE`) sent by a browser (it has an
+      `Origin` header or carries auth cookies) must send the token from
+      `GET /api/v1/auth/csrf` in `X-CSRF-Token`, and the CSRF cookie set by that call.
+      Fetch it once at startup and again after a `csrf_invalid` answer.
+    - A request from a foreign `Origin` is rejected with `origin_not_allowed`.
+    - Native clients (mobile) send `Authorization: Bearer` and no cookies, and need no
+      CSRF token. Sending a Bearer token together with an auth cookie is rejected with
+      `ambiguous_credentials`.
+
+    ## Authentication
+
+    - Sign up with `POST /api/v1/auth/register`. The answer is always `202`, whether or not
+      the address is taken. A verification link reaches the inbox:
+      `{APP_PUBLIC_URL}/verify-email#token=…`. The token is in the URL fragment, so it never
+      reaches a server log. The app reads it and calls `POST /api/v1/auth/verify-email`.
+      Links last 30 minutes and work once.
+    - `POST /api/v1/auth/login` needs a verified email. Wrong addresses and wrong passwords
+      get the same `invalid_credentials` answer. After repeated failures the address (or IP)
+      is locked for 1 minute, doubling up to 15 (`429 rate_limited` with `Retry-After`). When
+      a captcha is enabled, `captcha_required` asks for a Cloudflare Turnstile token in
+      `captchaToken`, solved on the widget rendered with `action: login` (sign-up: `register`);
+      a token from another form or host is `captcha_invalid`.
+    - Access tokens are EdDSA JWTs valid for 15 minutes. Refresh tokens are opaque, last
+      30 days and **rotate on every use**:
+      - A refresh token presented again within 10 seconds of its rotation answers
+        `409 refresh_conflict`. Retry the original request: another request (tab) already
+        holds the new tokens.
+      - Presented later, it counts as stolen. The whole session is revoked and every token
+        of it stops working (`401`).
+      - Clients must refresh in **single flight**: one refresh at a time, with every waiting
+        request reusing its result.
+    - `POST /api/v1/auth/logout` needs a valid access token. With an expired one, refresh first.
+    - **Password recovery:** `POST /api/v1/auth/forgot-password` always answers `202`, and an
+      address with an account gets a link to `{APP_PUBLIC_URL}/reset-password#token=…` (15
+      minutes, single use; a new request voids the earlier links). `POST
+      /api/v1/auth/reset-password` sets the new password, confirms the address and **signs out
+      every session**. Two-step verification stays on.
+    - One address receives at most 5 account emails (verification, sign-up attempt, reset) per
+      hour; more answers `429` before the address is even looked up.
+    - **Two-step verification (TOTP):**
+      - Turn it on with `POST /api/v1/auth/mfa/setup` (asks for the password again; returns the
+        secret and an `otpauth://` URI for a QR code, valid 15 minutes), then
+        `POST /api/v1/auth/mfa/enable` with a code from the authenticator app. The answer holds
+        10 recovery codes, **shown only once**.
+      - With it on, a correct password answers `200 {"mfaRequired": true, "mfaToken": "…",
+        "expiresIn": 300}` and no session. Send `POST /api/v1/auth/mfa/verify` with the
+        `mfaToken` and a 6-digit code or a recovery code to get the session (cookies or tokens,
+        as for a login). A `mfaToken` takes 5 codes; then sign in again (`mfa_challenge_invalid`).
+      - Each code works once: wait for the next one rather than reusing it. Wrong codes count
+        toward the lockout of the address, like wrong passwords.
+      - `POST /api/v1/auth/mfa/disable` takes the password and a code.
+      - `POST /api/v1/auth/mfa/recovery-codes` takes the password and a code too, and answers
+        10 new recovery codes (**shown only once**); the old ones stop working.
+      - A wrong password or code on these routes answers `403` (`password_incorrect`,
+        `mfa_code_invalid`), never `401`: the session is still valid.
+    - **Browsers** (requests with an `Origin` header) get the tokens only as `HttpOnly`,
+      `SameSite=Strict` cookies, never in the body:
+      - The access token goes in `__Host-monthra_at`, on `Path=/`.
+      - The refresh token goes in `__Secure-monthra_rt`, on `Path=/api/v1/auth/refresh`, so it
+        reaches no other route. `__Host-` requires `Path=/`, hence the `__Secure-` prefix.
+        Locally, without TLS, the cookies have no prefix.
+    - **Native clients** get the tokens in the JSON body. They keep them in secure storage and
+      send `Authorization: Bearer <access token>` and `{"refreshToken": "…"}` to the refresh route.
+    - Request bodies must be `application/json`. Unknown fields are rejected.
+
+    ## Account (`/api/v1/me`)
+
+    Every route acts on the caller of the access token; none takes a user id.
+    - `GET`/`PATCH /me` read the profile and change the display name. `GET`/`PATCH
+      /me/preferences` read and change the locale, theme and currency; a new locale applies to
+      the next answers on every device and to the account emails.
+    - `POST /me/password` asks for the current password, signs out **every other** session and
+      voids pending reset links. The caller's session stays.
+    - `GET /me/sessions` lists the active sessions (up to 100, the most recently used first).
+      `DELETE /me/sessions/{id}` signs one out (another user's session answers `404`, like an
+      unknown one) and `DELETE /me/sessions` signs out all but the current one.
+    - `DELETE /me` erases the account and its data (LGPD). It takes the password and, with
+      two-step verification on, a code. Every session stops working at once. The security
+      audit trail is kept for its retention period; the address can sign up again.
+    - `POST /me/export` downloads everything the account holds (LGPD access and portability)
+      as a ZIP of JSON files, after the same step-up as `DELETE /me`. Each export is audited
+      (`data_exported`) and emailed to the owner, and has its own budget (5 per hour by
+      default, failed step-ups included).
+    - Wrong passwords and codes here answer `403` (`password_incorrect`, `mfa_code_invalid`) and
+      count toward the lockout of the address.
+
+    ## Money
+
+    - Every amount is an **integer in minor units** (cents) of its currency:
+      `"initialBalance": 150000` is R$ 1,500.00. Never a float, never a decimal string.
+      Amounts are bounded by 10^13 in absolute value, so totals stay exact in clients that
+      hold numbers as doubles (JavaScript, Dart on the web).
+    - Each account has its own currency (`BRL`, `USD` or `EUR`), fixed when it is created.
+      Totals are grouped by currency; nothing is converted.
+
+    ## Accounts (`/api/v1/accounts`)
+
+    - Accounts are `checking`, `savings`, `credit_card`, `cash` or `brokerage`. A credit card
+      needs `card` (closing day, due day, optional limit); the other types refuse it.
+    - `type` and `currency` never change (they are not fields of the `PATCH`): create another
+      account instead.
+    - `PATCH` with `"archived": true` hides an account from `GET /accounts`; it comes back with
+      `?includeArchived=true` and with `"archived": false`. An archived account keeps its history.
+    - One user holds at most 100 accounts, archived ones included (`409 limit_reached`).
+    - Every account answers `balance` (the initial balance plus the transactions up to
+      `?asOf=YYYY-MM-DD`, the client's local today; today in UTC when absent) and
+      `projectedBalance` (plus every transaction, future ones included).
+    - An account with transactions (as their account or as the destination of a transfer)
+      cannot be deleted (`409 account_in_use`): archive it instead.
+    - Every route acts on the caller's accounts only: another user's account answers `404`,
+      exactly like one that does not exist.
+
+    ## Categories (`/api/v1/categories`)
+
+    - A category is `expense` or `income`, fixed when it is created, with a Lucide icon name in
+      kebab-case (`shopping-cart`) and a `#RRGGBB` color (answered in upper case).
+    - Every user starts with 22 default categories, created on their first `GET` or `POST`.
+      A default carries its `defaultKey` (`groceries`, `salary`, ...) and is named in the
+      caller's language (the stored preference) until renamed; a renamed default keeps its
+      key and its new name in every language. A deleted default does not come back.
+    - One user holds at most 200 categories, the defaults included (`409 limit_reached`).
+    - A category with transactions cannot be deleted (`409 category_in_use`) unless
+      `?reassignTo=` names another category of the same kind, which takes its transactions.
+    - Every route acts on the caller's categories only: another user's category answers `404`.
+
+    ## Transactions (`/api/v1/transactions`)
+
+    - A transaction is an `expense`, an `income` or a `transfer` between two of the caller's
+      accounts. `kind` is fixed when it is created.
+    - `amount` is always positive, in minor units of the account's currency (`currency` in
+      the answer); the kind gives the direction.
+    - Expenses and income need a `categoryId` of the same kind (`kind_mismatch` otherwise);
+      transfers have none.
+    - A transfer names `toAccountId`. Between accounts of one currency the amount received
+      (`toAmount`) equals `amount` and may be left out; between two currencies `toAmount` is
+      required (what arrived, in the destination's currency). Nothing is converted.
+    - `date` is a civil day (`"2026-11-30"`, from 1900 to 2100), with no time and no zone, so
+      a transaction stays in its month wherever the user is. Future days are allowed.
+    - An archived account takes no new transactions (`archived` on the field); its existing
+      ones can still be changed.
+    - `GET /transactions` answers pages, newest day first, with `nextCursor` (opaque, null on
+      the last page) to pass back as `?cursor=`. Filters: `from`/`to` (days, both included),
+      `accountId` (its transactions and the transfers it received), `categoryId`, `kind`,
+      `tag`, `q` (text in the description, ignoring case and accents), `invoice` (with
+      `accountId`: the transactions of one invoice of that card), `installmentGroupId`
+      (the installments of one purchase) and `recurrenceId` (the occurrences of one
+      recurrence).
+    - Every route acts on the caller's transactions only: another user's transaction, or an
+      id of another user's account or category in the body, reads like one that does not
+      exist (`404`, or `invalid` on the field).
+
+    ## Installments
+
+    - An expense on any account may be split into 2 to 48 monthly installments:
+      `installments` on `POST /transactions`, with `amount` the total. Each installment is a
+      transaction of its own, with `installment: {groupId, number, count}`; the answer is
+      the first one, and `?installmentGroupId=` lists them all.
+    - Installment *i* takes `amount / count`, the first one the remainder too. It falls on
+      the day of the purchase *i*-1 months later (the last day of a shorter month: a purchase
+      on January 31 falls on February 28, then March 31). On a credit card it belongs to the
+      first one's invoice plus *i*-1 (`invoiceMonth` names the first invoice).
+    - `PATCH` and `DELETE` take `?scope=this|future|all` (`this` by default): the installment
+      addressed, it and the ones numbered after it, or the whole purchase. A scope on a
+      transaction outside a purchase reaches that transaction alone.
+    - A scoped `PATCH` gives the other installments the changes it makes to the one
+      addressed: `amount` (of each installment), `categoryId`, `description`, `tags` and
+      `accountId` take its new value; a new `date` moves each one by the same months, on the
+      new day; when the day, the account or the invoice changes, installment *j* takes the
+      addressed one's invoice plus *j*-*k*. A field sent with the value it already has changes
+      nothing, so a client may send its whole form. The answer is the installment addressed.
+    - A purchase stays on one account: changing `accountId` of an installment needs
+      `scope=all` (`scope: invalid` otherwise).
+    - Deleting installments leaves the others numbered as they were (`1/12`); the number of
+      installments never changes (delete the purchase and create it again).
+
+    ## Recurrences (`/api/v1/recurrences`)
+
+    - A recurrence is a transaction that repeats (rent, a subscription, a salary, a weekly
+      saving): an expense, income or transfer with the fields of a transaction, without its
+      day, and a rule. `frequency` is `daily`, `weekly`, `monthly` or `yearly`, every
+      `interval` (1 to 99) of them, counted from `startDate`: a monthly rule from January 31
+      falls on February 28, then March 31; a yearly one from February 29 on February 28 of
+      common years. It ends on `endDate` (the last day an occurrence may fall on), or after
+      `count` occurrences (stored as that `endDate`), or never.
+    - Occurrences are created as transactions when they fall due, on the reads of
+      transactions, accounts (balances), invoices and recurrences, up to `?asOf` (the
+      client's local today; today in UTC when absent; never more than a day from today in
+      UTC). A `startDate` in the past creates the history at once (at most 500 per read; the
+      next reads create the rest), and after a long absence the first read creates what fell
+      due meanwhile. Each occurrence carries `recurrence: {id, occurrenceDate}`, the day the
+      rule gave it, and is created only once.
+    - `nextDate` is the next occurrence not created yet (null once the recurrence ended),
+      `lastDate` the last one created. `GET /recurrences/upcoming?to=` projects the next
+      ones, stored nowhere.
+    - `PATCH /recurrences/{id}` changes what the next occurrences will be, never the
+      transactions already created. A new `startDate` must come after `lastDate`
+      (`out_of_range`): the rent moving to the 10th from December is
+      `{"startDate": "2026-12-10"}`. `DELETE /recurrences/{id}` stops the recurrence and keeps
+      its transactions.
+    - On an occurrence, `PATCH /transactions/{id}?scope=future|all` gives the later (or all)
+      occurrences and the recurrence itself the changes it makes to the one addressed:
+      `amount`, `categoryId`, `description`, `tags`, `accountId`, `toAccountId` and
+      `toAmount`. An occurrence moved to another account picks its invoice again by its own
+      day. Its `date` and invoice change with `scope=this` only (`scope: invalid`); the days
+      of the next ones change with the rule. `DELETE ?scope=future` ends the recurrence
+      before the occurrence and deletes it and the later ones. When that leaves the rule no
+      day (the occurrence is on or before `startDate`), the recurrence goes, unless
+      occurrences from before it remain (a `startDate` moved past them): it then stays,
+      ended, with no `nextDate` and an `endDate` before its `startDate`. `?scope=all` deletes
+      the recurrence and every occurrence.
+    - An account an active recurrence names cannot be archived, and one any recurrence names
+      cannot be deleted (`409 used_by_recurrence`); a category one names cannot be deleted
+      without `reassignTo`, which moves the recurrences too.
+
+    ## Credit card invoices (`/api/v1/accounts/{id}/invoices`)
+
+    - An invoice is named after the month it falls due in (`"2026-12"` falls due on the
+      card's `dueDay` of December). It closes on `closingDay` of that month when `dueDay` comes
+      later, of the month before otherwise; a day past the end of a shorter month is its last
+      day.
+    - A transaction on a card belongs to an invoice (`invoiceMonth`): an expense or a transfer
+      out of the card is a charge, an income on it (a refund) a credit. A purchase belongs to
+      the first invoice that closes after its day, so one on the closing day goes to the next
+      invoice.
+    - Paying an invoice is a `transfer` to the card; `toInvoiceMonth` is the invoice it pays,
+      by default the last one closed on the payment's day.
+    - The invoice is stored with the transaction when it is written, so changing the card's
+      days later moves no transaction. A transaction may name another invoice
+      (`invoiceMonth`/`toInvoiceMonth`, within 12 months of the one its day picks): a purchase
+      the bank posted late, a payment made early. A change of day or account picks the invoice
+      again unless the change names one; an empty one picks it from the day again.
+    - What an invoice leaves unpaid rolls into the next one as `previousBalance`, the card's
+      opening debt (a negative `initialBalance`) included. There is no interest and no minimum
+      payment. A negative balance is a credit.
+    - `status` on `?asOf=` (the client's local today): `upcoming` (its cycle has not begun),
+      `open`, `closed` (waiting for its payment), `paid`, `overdue` (past its due day with
+      something left) or `carried_over` (the next invoice closed with what it left).
+    - Closing and due days come from the card's current settings.
+
+    ## Dashboard (`/api/v1/dashboard/summary`)
+
+    - One month by currency, with no conversion: `income` and `expense` add up the whole
+      month, the days still to come included (an installment later in the month); transfers
+      are neither. `scheduled` is what the recurrences are still to create in the month.
+    - `balance` is the net worth on `asOf`: the month's last day, or the reader's today when
+      that comes first. A card's debt counts against it; archived accounts count. The
+      initial balances count in every month, as on `/accounts?asOf`.
+    - `history` holds the 12 months up to `month`, oldest first; `netWorth` is null for a
+      month after `asOf`.
+    - Accounts and categories come as ids: their names, icons and colors come from
+      `/accounts` and `/categories`.
+    - The income of the investments (`income` movements) counts in `income` and
+      `incomeByCategory` of its month, under its category; the portfolio itself counts in no
+      `balance` and no `netWorth`.
+    - Summaries are cached for 5 minutes and every write to the caller's data drops them, so
+      a change shows on the next read.
+
+    ## Budgets (`/api/v1/budgets`)
+
+    - A budget is the most the caller means to spend on one expense category in one month,
+      in one currency: only the expenses in that currency count, with no conversion. One per
+      category and month (`409 budget_exists`); the category, month and currency never change.
+    - `spent` adds up the category's expenses over the whole month, the days still to come
+      included (an installment later in the month), as the dashboard counts them.
+      `scheduled` is what the recurrences are still to create in the month; it never counts
+      toward `status`: `ok`, `warning` (from `warnAt` percent of `limit`, 80 by default, the
+      limit itself included) or `exceeded` (past `limit`).
+    - The budgets of a month carry on to the next one when it starts, so a change or a
+      deletion applies from its month on and the months gone by keep theirs. Budgets are
+      created for the reader's month (`asOf`) or one gone by; a later month is a projection
+      of the reader's (`projected: true`, no ids) until it starts.
+    - Alerts: when spending crosses a budget's warning share or its limit, the caller gets
+      one email, once per budget and month for each, unless `budgetAlerts` is off in
+      `PATCH /api/v1/me/preferences`. Only spending in the current month alerts; creating a
+      budget or changing its limit is silent, and raising the limit rearms the alerts. The
+      email names no category and links to `/budgets?month=YYYY-MM` on the web app.
+    - Deleting a category deletes its budgets in every month.
+
+    ## Investments (`/api/v1/investments`)
+
+    - The portfolio stands apart from the accounts: no movement changes an account's
+      balance. An investment may name the account it is kept at (`accountId`, one of the
+      caller's in the same currency, not a credit card), for grouping only; deleting that
+      account leaves the investment with no account.
+    - `type` is `fixed_income`, `stock`, `real_estate_fund`, `etf`, `crypto`, `fund`,
+      `pension` or `other`. `mode` tells how the position is tracked, and never changes (nor
+      does `currency`): `units` (a quantity at the last price; the default for stock,
+      real_estate_fund, etf and crypto) or `value` (money in and out, and the value read on a
+      statement; the default for the rest).
+    - Quantities and prices are **decimal strings** with up to 8 places, never numbers:
+      `"0.01234567"`, `"38.42"`. A price is in major units per unit (a unit may be worth a
+      fraction of a cent); every other amount is an integer in minor units, as elsewhere.
+    - Movements (`/investments/{id}/movements`), up to the reader's today (`asOf`):
+
+      | type | units | value |
+      |---|---|---|
+      | `buy` | `quantity`, `amount` (before fees), `fees?` | `amount`, `fees?` |
+      | `sell` | `quantity`, `amount`, `fees?` | `amount`, `fees?` |
+      | `income` | `amount`, `categoryId` | `amount`, `categoryId` |
+      | `fee` | `amount` | `amount` |
+      | `valuation` | `price` | `amount` (the position's value) |
+
+      A field the type does not take is `invalid`; in answers it is null. `type` never
+      changes.
+    - The position replays the movements by day (within a day: buys, sales, income, fees,
+      then valuations, the day's close). Units: the average cost includes the buys' fees, a
+      sale takes its share of it and realizes the rest (less its fees), the last price is the
+      latest valuation or trade (`amount / quantity`). Value: a sale takes the cost in
+      proportion to the value; redeeming the value or more closes the position. `income` and
+      `fee` count in the return only. `returnBps` is `totalReturn / contributed` in basis
+      points (a simple return).
+    - A sale of more units than held on its day is refused (`quantity: exceeds_position`), and
+      so is a change or deletion that leaves a later sale uncovered (`409 exceeds_position`
+      on a deletion).
+    - `income` counts as income of its month on the dashboard; its category is in use
+      (`409 category_in_use`) until `reassignTo` moves it.
+    - Up to 200 investments (`409 limit_reached`) and 5000 movements each.
+
+    ## Reports (`/api/v1/reports`)
+
+    - `GET /reports/summary?from=YYYY-MM&to=YYYY-MM` sums whole months by currency, with no
+      conversion, as the dashboard counts them: every day of each month (installments still
+      to come included), the income of the investments as income, transfers as neither. By
+      default it covers the 12 months up to the reader's; at most 60 months
+      (`to: out_of_range`), never ending before it starts (`to: invalid`).
+    - Beside the totals (`savingsRateBps` is `net / income` in basis points, null without
+      income) come each month (`netWorth` at its end, null after `asOf`), the categories (with
+      `previousAmount`, the period of the same length right before), the accounts and the
+      tags (a transaction counts under each of its tags). The investments' income
+      (`investmentIncome`) is in no account and no tag.
+    - The app renders the PDF of a report; the server exports CSV only.
+    - `GET /reports/export?format=csv` takes the filters of `GET /transactions` and streams
+      every transaction they select, newest first, as an attachment. The layout follows the
+      caller's language: pt-BR and es-ES split columns on `;` with a decimal comma and
+      `dd/mm/yyyy` days, en-US on `,` with a decimal point and ISO days. The file is UTF-8 with
+      a byte order mark; headers, kinds and default category names are translated. Amounts
+      are signed (expenses and transfers out negative), with no thousands separator; text
+      that a spreadsheet would read as a formula starts with `'`. Each export is audited.
+
+    ## Rate limits
+
+    Every `/api/v1` response carries `RateLimit-Limit`, `RateLimit-Remaining` and
+    `RateLimit-Reset` (seconds). A spent budget answers `429` (`rate_limited`) with
+    `Retry-After` (seconds). On top of the per-user budget, the reports have their own (30
+    per minute by default), the exports theirs (10 per hour) and the data export of the
+    account its own (5 per hour).
+  license:
+    name: Proprietary
+servers:
+  - url: http://localhost:8080
+    description: Local
+# Public by default; authenticated operations declare their own security.
+security: []
+tags:
+  - name: health
+    description: Liveness and readiness probes
+  - name: auth
+    description: Authentication and browser session protection
+  - name: me
+    description: The caller's own account, preferences, password, sessions, data export and deletion
+  - name: accounts
+    description: The caller's money accounts (bank, savings, credit card, cash, brokerage)
+  - name: categories
+    description: The caller's expense and income categories
+  - name: transactions
+    description: The caller's expenses, income and transfers
+  - name: invoices
+    description: The invoices of the caller's credit cards
+  - name: recurrences
+    description: The caller's recurring transactions and their occurrences
+  - name: dashboard
+    description: The caller's monthly summary
+  - name: budgets
+    description: The caller's monthly budgets by expense category, and their alerts
+  - name: investments
+    description: The caller's portfolio, its movements and positions
+  - name: reports
+    description: The caller's reports of a period and the export of their transactions
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      summary: Liveness probe
+      description: Reports that the process is up. Never checks dependencies.
+      operationId: getHealthz
+      responses:
+        "200":
+          description: The process is up.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+  /readyz:
+    get:
+      tags: [health]
+      summary: Readiness probe
+      description: Checks MongoDB and Redis within 2 seconds.
+      operationId: getReadyz
+      responses:
+        "200":
+          description: Every dependency answered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/csrf:
+    get:
+      tags: [auth]
+      summary: CSRF token
+      description: |
+        Sets the readable CSRF cookie (`__Host-monthra_csrf` behind TLS, `monthra_csrf`
+        locally; `SameSite=Strict`, not `HttpOnly`) and returns the same token. A request
+        that already carries a valid token gets that token back, so open tabs keep theirs.
+      operationId: getCsrfToken
+      responses:
+        "200":
+          description: The token to send in `X-CSRF-Token`.
+          headers:
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CsrfToken"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /api/v1/auth/register:
+    post:
+      tags: [auth]
+      summary: Sign up
+      description: |
+        Creates an unverified account and emails a verification link. Always `202` for valid
+        input. If the address is taken, its owner gets a "someone tried to sign up" email
+        instead, and the existing account is untouched. The password must have 10 to 1024
+        characters and must not appear in known breaches (`breached`).
+      operationId: register
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "202":
+          description: Accepted; check the inbox.
+        "403":
+          $ref: "#/components/responses/AuthForbidden"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/verify-email:
+    post:
+      tags: [auth]
+      summary: Confirm an email address
+      operationId: verifyEmail
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TokenRequest"
+      responses:
+        "204":
+          description: The address is confirmed.
+        "400":
+          $ref: "#/components/responses/TokenInvalid"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /api/v1/auth/verify-email/resend:
+    post:
+      tags: [auth]
+      summary: Send a new verification link
+      description: |
+        Always `202` for a well-formed address. Only an unverified account gets a new link,
+        and the earlier links stop working.
+      operationId: resendVerification
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmailRequest"
+      responses:
+        "202":
+          description: Accepted.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: Sign in with email and password
+      description: |
+        Opens a session, or, when two-step verification is on, answers an `MFAChallenge`
+        (no cookies, no tokens) to complete with `POST /api/v1/auth/mfa/verify`.
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: |
+            Signed in (`Session`, with cookies for browsers), or the second factor is required
+            (`MFAChallenge`).
+          headers:
+            Set-Cookie:
+              description: Browsers only, and only with a `Session`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Session"
+                  - $ref: "#/components/schemas/MFAChallenge"
+        "401":
+          description: Wrong email or password (`invalid_credentials`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          $ref: "#/components/responses/AuthForbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/forgot-password:
+    post:
+      tags: [auth]
+      summary: Ask for a password reset link
+      description: |
+        Always `202` for a well-formed address. An address with an account (verified or not)
+        gets a single-use link valid for 15 minutes; the earlier links stop working.
+      operationId: forgotPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmailRequest"
+      responses:
+        "202":
+          description: Accepted; check the inbox.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/reset-password:
+    post:
+      tags: [auth]
+      summary: Set a new password with a reset link
+      description: |
+        Sets the password, confirms the address, revokes every session (browsers also get
+        their auth cookies cleared) and emails a notice. A password refused by the policy
+        (`422`) leaves the link usable.
+      operationId: resetPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResetPasswordRequest"
+      responses:
+        "204":
+          description: The password changed; sign in again.
+        "400":
+          $ref: "#/components/responses/TokenInvalid"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/mfa/verify:
+    post:
+      tags: [auth]
+      summary: Complete a login with a TOTP or recovery code
+      operationId: verifyMfa
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MFAVerifyRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/Session"
+        "401":
+          description: |
+            The `mfaToken` is unknown, expired, used or out of attempts
+            (`mfa_challenge_invalid`): sign in again.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          $ref: "#/components/responses/MFAForbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/mfa/setup:
+    post:
+      tags: [auth]
+      summary: Start turning two-step verification on
+      description: |
+        Asks for the password again and returns a new TOTP secret (SHA-1, 6 digits, 30
+        seconds) for the authenticator app. Nothing changes until `/auth/mfa/enable` confirms
+        it, within 15 minutes. A new setup replaces an unfinished one.
+      operationId: setupMfa
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MFASetupRequest"
+      responses:
+        "200":
+          description: The secret, never stored in clear text.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MFASetup"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/MFAForbidden"
+        "409":
+          $ref: "#/components/responses/MFAConflict"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/mfa/enable:
+    post:
+      tags: [auth]
+      summary: Confirm the setup and turn two-step verification on
+      operationId: enableMfa
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MFAEnableRequest"
+      responses:
+        "200":
+          description: On. The recovery codes are shown only this once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryCodes"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/MFAForbidden"
+        "409":
+          $ref: "#/components/responses/MFAConflict"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/mfa/disable:
+    post:
+      tags: [auth]
+      summary: Turn two-step verification off
+      description: Takes the password and a current TOTP or recovery code.
+      operationId: disableMfa
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MFADisableRequest"
+      responses:
+        "204":
+          description: Off; the secret and the recovery codes are deleted.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/MFAForbidden"
+        "409":
+          $ref: "#/components/responses/MFAConflict"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/mfa/recovery-codes:
+    post:
+      tags: [auth]
+      summary: Replace the recovery codes
+      description: |
+        Takes the password and a current TOTP or recovery code, then replaces every recovery
+        code with 10 new ones and emails a notice. A recovery code sent as the code is spent
+        with the rest.
+      operationId: regenerateRecoveryCodes
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MFARecoveryCodesRequest"
+      responses:
+        "200":
+          description: "The new codes, shown only this once (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryCodes"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/MFAForbidden"
+        "409":
+          $ref: "#/components/responses/MFAConflict"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/refresh:
+    post:
+      tags: [auth]
+      summary: Rotate the refresh token
+      description: |
+        Browsers send no body; the `__Secure-monthra_rt` cookie carries the token. Native
+        clients send it in the body. Refresh in single flight (see the API description).
+      operationId: refresh
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/Session"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            The token was rotated moments ago by a concurrent request (`refresh_conflict`).
+            Retry the original request with the credentials that request received.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      summary: Sign out
+      description: Ends the session, denylists the access token and clears the auth cookies.
+      operationId: logout
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Signed out.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/me:
+    get:
+      tags: [me]
+      summary: Read the caller's profile
+      operationId: getMe
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "The profile (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [me]
+      summary: Change the display name
+      description: Only `name` can change here; any other field is rejected (`bad_request`).
+      operationId: updateMe
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMeRequest"
+      responses:
+        "200":
+          description: The updated profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          description: Malformed body or unknown field (`bad_request`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [me]
+      summary: Delete the account and its data (LGPD)
+      description: |
+        Takes the password and, with two-step verification on, a TOTP or recovery code. Every
+        session is signed out first, then the data of each feature is erased and the account
+        last; a failure leaves the account in place, so the request can be sent again. The
+        security audit trail (without the address) is kept for its retention period, and the
+        owner gets a confirmation email. Browsers get their auth cookies cleared.
+      operationId: deleteMe
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteAccountRequest"
+      responses:
+        "204":
+          description: Deleted.
+        "403":
+          $ref: "#/components/responses/MFAForbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/me/preferences:
+    get:
+      tags: [me]
+      summary: Read the preferences
+      operationId: getPreferences
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The preferences.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Preferences"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [me]
+      summary: Change some preferences
+      description: |
+        Absent or `null` fields stay as they are. One unsupported value rejects the whole
+        change (`422`, the field with code `invalid`). A new locale applies to the next answers
+        on every device and to the account emails.
+      operationId: updatePreferences
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PreferencesPatch"
+      responses:
+        "200":
+          description: The resulting preferences.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Preferences"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/me/password:
+    post:
+      tags: [me]
+      summary: Change the password
+      description: |
+        Asks for the current password, applies the password policy and the breach check, signs
+        out every other session, voids pending reset links and emails a notice. The caller's
+        session stays.
+      operationId: changePassword
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordRequest"
+      responses:
+        "204":
+          description: Changed.
+        "403":
+          $ref: "#/components/responses/MFAForbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/me/sessions:
+    get:
+      tags: [me]
+      summary: List the active sessions
+      description: |
+        Up to 100, the most recently used first. `lastUsedAt` moves on each refresh, so it is
+        accurate to the access token lifetime (15 minutes).
+      operationId: listSessions
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "The sessions (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [me]
+      summary: Sign out every other session
+      operationId: revokeOtherSessions
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Every session but the current one is signed out.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/me/sessions/{id}:
+    delete:
+      tags: [me]
+      summary: Sign out one session
+      description: |
+        Signing out the current session clears a browser's auth cookies. Repeating the request
+        for an already signed-out session answers `204` again.
+      operationId: revokeSession
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Signed out.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Not one of the caller's sessions, or expired (`not_found`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/me/export:
+    post:
+      tags: [me]
+      summary: Export every record of the account (LGPD)
+      description: |
+        Takes the password and, with two-step verification on, a TOTP or recovery code, like
+        `DELETE /me`. The answer is a ZIP archive streamed as the records are read: a failure
+        after it started aborts the response, so an archive that does not finish (and cannot
+        be opened) is incomplete. The occurrences of the recurrences due up to today in UTC are
+        created first. Each export records `data_exported` in the audit trail and emails the
+        owner, with a password reset link in case it was not them.
+
+        The archive holds, in this order (each list a JSON array, one record per line, `[]`
+        when empty; ids, amounts, days and times as the API gives them; no owner id):
+
+        | File | Content |
+        |---|---|
+        | `manifest.json` | `{format: "monthra-data-export", version: 1, exportedAt, userId}` |
+        | `profile.json` | the account, as `GET /me` answers |
+        | `accounts.json` | `Account` records, archived ones included, without `balance` and `projectedBalance` |
+        | `categories.json` | `Category` records, a default one named in the stored language until renamed |
+        | `transactions.json` | every `Transaction`, newest day first |
+        | `recurrences.json` | `Recurrence` records, ended ones included |
+        | `budgets.json` | the budgets of every month, oldest first: `Budget` without `spent`, `scheduled`, `remaining` and `status` |
+        | `investments.json` | `Investment` records without `position` |
+        | `investment-movements.json` | `Movement` records, by investment in the order above, each one's newest first |
+        | `sessions.json` | every stored session (active, expired or signed out until removed) with `revokedAt` |
+        | `audit-log.json` | the security events kept: `{event, sessionId, ip, userAgent, reason, createdAt}`, newest first |
+
+        Never exported: the password hash, the two-step secret and recovery codes, and the
+        refresh and email tokens. Balances, budget usage and positions are left out: they are
+        computed again from the records.
+      operationId: exportMe
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExportDataRequest"
+      responses:
+        "200":
+          description: "The archive (`Cache-Control: no-store`), named after today in UTC."
+          headers:
+            Content-Disposition:
+              description: '`attachment; filename="monthra-data-YYYY-MM-DD.zip"`'
+              schema:
+                type: string
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        "403":
+          $ref: "#/components/responses/MFAForbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/accounts:
+    get:
+      tags: [accounts]
+      summary: List the accounts
+      description: Oldest first. Archived accounts only with `includeArchived=true`.
+      operationId: listAccounts
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: includeArchived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: "The accounts, every one of them (at most 100; `Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountList"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags: [accounts]
+      summary: Create an account
+      description: A new account's `balance` and `projectedBalance` are its initial balance.
+      operationId: createAccount
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AccountCreate"
+      responses:
+        "201":
+          description: Created.
+          headers:
+            Location:
+              description: The path of the new account.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Account"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/LimitReached"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/accounts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [accounts]
+      summary: Read an account
+      operationId: getAccount
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: "The account (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Account"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [accounts]
+      summary: Change an account
+      description: |
+        Absent fields stay as they are; `card` replaces the whole settings (an absent `limit`
+        removes the limit). `type`, `currency` and `source` are not fields: sending them answers
+        `400`. A change that changes nothing answers the account as it is. Archiving an
+        account an active recurrence names answers `409 used_by_recurrence`.
+      operationId: updateAccount
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AccountPatch"
+      responses:
+        "200":
+          description: The account after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Account"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/UsedByRecurrence"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [accounts]
+      summary: Delete an account
+      description: |
+        Deletes an account without transactions for good. An account with transactions (as
+        their account or as the destination of a transfer) answers `409 account_in_use`:
+        archive it to keep its history. One a recurrence names, even an ended one, answers
+        `409 used_by_recurrence`. The investments kept at it stay, with no account.
+      operationId: deleteAccount
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Deleted.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/AccountInUse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/accounts/{id}/invoices:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [invoices]
+      summary: List the invoices of a credit card
+      description: |
+        One invoice per month from `from` to `to` (both included, at most 24), the months
+        without transactions included. A missing bound takes the other one; with neither, the
+        invoice open on `asOf`. An account that is not a credit card has no invoices and
+        answers `404`, like another user's account.
+      operationId: listInvoices
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/Month"
+        - name: to
+          in: query
+          required: false
+          description: "Not before `from` (`to: invalid`), at most 23 months after it (`to: out_of_range`)."
+          schema:
+            $ref: "#/components/schemas/Month"
+        - name: asOf
+          in: query
+          required: false
+          description: The day the statuses (and the default invoice) are read on, the client's local today; today in UTC when absent.
+          schema:
+            $ref: "#/components/schemas/Date"
+      responses:
+        "200":
+          description: "The invoices, oldest first (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvoiceList"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/categories:
+    get:
+      tags: [categories]
+      summary: List the categories
+      description: |
+        Oldest first, so the defaults come in their curated order (expenses, then income) and
+        new categories after them. The first call of a user creates the default categories.
+      operationId: listCategories
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [expense, income]
+      responses:
+        "200":
+          description: "The categories, every one of them (at most 200; `Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoryList"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags: [categories]
+      summary: Create a category
+      description: The default categories are created first, and count toward the limit of 200.
+      operationId: createCategory
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CategoryCreate"
+      responses:
+        "201":
+          description: Created.
+          headers:
+            Location:
+              description: The path of the new category.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Category"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/LimitReached"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/categories/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [categories]
+      summary: Read a category
+      operationId: getCategory
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "The category (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Category"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [categories]
+      summary: Change a category
+      description: |
+        Absent fields stay as they are. Naming a default category fixes its name in every
+        language. `kind` and `defaultKey` are not fields: sending them answers `400`. A change
+        that changes nothing answers the category as it is.
+      operationId: updateCategory
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CategoryPatch"
+      responses:
+        "200":
+          description: The category after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Category"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [categories]
+      summary: Delete a category
+      description: |
+        Deletes the category for good. A deleted default is not created again. A category with
+        transactions answers `409 category_in_use`, unless `reassignTo` names another of the
+        caller's categories of the same kind: its transactions move there first
+        (`reassignTo: invalid` for an unknown or the same category, `kind_mismatch` for the
+        other kind), and the recurrences naming it too. Without `reassignTo`, a category a
+        recurrence names answers `409 used_by_recurrence`. Its budgets are deleted with it, in
+        every month.
+      operationId: deleteCategory
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: reassignTo
+          in: query
+          required: false
+          description: The category that takes the transactions of the deleted one.
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/CategoryInUse"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/transactions:
+    get:
+      tags: [transactions]
+      summary: List the transactions
+      description: |
+        One page, newest day first (ties broken by the newest record). Pass `nextCursor` back
+        as `cursor` for the next page; keep the same filters. Empty parameters are ignored.
+      operationId: listTransactions
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/TransactionFrom"
+        - $ref: "#/components/parameters/TransactionTo"
+        - $ref: "#/components/parameters/TransactionAccountId"
+        - $ref: "#/components/parameters/TransactionCategoryId"
+        - $ref: "#/components/parameters/TransactionKind"
+        - $ref: "#/components/parameters/TransactionTag"
+        - $ref: "#/components/parameters/TransactionSearch"
+        - $ref: "#/components/parameters/TransactionInvoice"
+        - $ref: "#/components/parameters/TransactionInstallmentGroupId"
+        - $ref: "#/components/parameters/TransactionRecurrenceId"
+        - $ref: "#/components/parameters/AsOf"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: cursor
+          in: query
+          required: false
+          description: The `nextCursor` of the previous page.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "One page (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionPage"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags: [transactions]
+      summary: Create a transaction
+      description: |
+        The accounts and the category are looked up among the caller's records only: another
+        user's id is `invalid`, like one that does not exist. An archived account is
+        `archived`. With `installments`, it creates the installments of the purchase and
+        answers the first one.
+      operationId: createTransaction
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransactionCreate"
+      responses:
+        "201":
+          description: Created.
+          headers:
+            Location:
+              description: The path of the new transaction (the first installment of a purchase).
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transaction"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/transactions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [transactions]
+      summary: Read a transaction
+      operationId: getTransaction
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "The transaction (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transaction"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [transactions]
+      summary: Change a transaction
+      description: |
+        Absent (or null) fields stay as they are; an empty `description` or `tags` clears
+        them, and `tags` replaces the whole list. `kind`, `currency` and `source` are not
+        fields: sending them answers `400`. Only an account the change moves the transaction
+        to must be active, so a transaction of an archived account can still be corrected.
+        Between accounts of one currency `toAmount` follows `amount`; a change that makes a
+        transfer cross currencies needs `toAmount`. A change that changes nothing answers the
+        transaction as it is. On an installment, `scope` reaches the other installments of
+        the purchase (see Installments); on an occurrence, the other occurrences and the
+        recurrence (see Recurrences).
+      operationId: updateTransaction
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/EditScope"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransactionPatch"
+      responses:
+        "200":
+          description: The transaction after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transaction"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [transactions]
+      summary: Delete a transaction
+      description: |
+        Deletes the transaction for good; on an installment, `scope` reaches the others of
+        the purchase, and the ones left keep their numbers. On an occurrence, `future` ends
+        the recurrence before it and deletes the later ones too; `all` deletes the recurrence
+        and every occurrence.
+      operationId: deleteTransaction
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/EditScope"
+      responses:
+        "204":
+          description: Deleted.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/recurrences:
+    get:
+      tags: [recurrences]
+      summary: List the recurrences
+      description: |
+        The whole list (up to 200, ended ones included), oldest first, after the occurrences
+        due up to `asOf` are created.
+      operationId: listRecurrences
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: "The recurrences (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecurrenceList"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags: [recurrences]
+      summary: Create a recurrence
+      description: |
+        The template follows the rules of a transaction on `startDate`: the accounts and the
+        category are looked up among the caller's records only, and an archived account is
+        `archived`. The occurrences due up to `asOf` are created at once, so the answer shows
+        `lastDate` and `nextDate` after them. A user holds at most 200 recurrences
+        (`409 limit_reached`).
+      operationId: createRecurrence
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecurrenceCreate"
+      responses:
+        "201":
+          description: Created.
+          headers:
+            Location:
+              description: The path of the new recurrence.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Recurrence"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/LimitReached"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/recurrences/upcoming:
+    get:
+      tags: [recurrences]
+      summary: Project the next occurrences
+      description: |
+        The occurrences of the caller's active recurrences not created yet, up to `to`,
+        earliest first (at most 1000). Stored nowhere: what a later read will create.
+      operationId: upcomingRecurrences
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: to
+          in: query
+          required: false
+          description: |
+            The last day projected: 30 days after `asOf` by default, at most 366 after it
+            (`out_of_range`), not before it (`invalid`).
+          schema:
+            $ref: "#/components/schemas/Date"
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: "The projection (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpcomingList"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/recurrences/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [recurrences]
+      summary: Read a recurrence
+      operationId: getRecurrence
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: "The recurrence (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Recurrence"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [recurrences]
+      summary: Change a recurrence
+      description: |
+        Changes what the next occurrences will be, never the transactions already created
+        (a scoped `PATCH /transactions/{id}` changes those). `kind`, `currency` and `source`
+        are not fields: sending them answers `400`. The occurrences the new rule makes due up
+        to `asOf` are created at once.
+      operationId: updateRecurrence
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecurrencePatch"
+      responses:
+        "200":
+          description: The recurrence after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Recurrence"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [recurrences]
+      summary: Delete a recurrence
+      description: |
+        Stops the recurrence for good; the transactions it created stay, with their
+        `recurrence` link. `DELETE /transactions/{id}?scope=all` on an occurrence deletes both.
+      operationId: deleteRecurrence
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Deleted.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/dashboard/summary:
+    get:
+      tags: [dashboard]
+      summary: Summarize a month
+      description: |
+        The caller's month by currency: income, expense and net of the whole month, what the
+        recurrences are still to create in it, expenses and income by category, the net worth
+        and each account's balance on `asOf`, and 12 months of history. The occurrences of the
+        recurrences due up to the reader's today are created first.
+      operationId: dashboardSummary
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: month
+          in: query
+          required: false
+          description: The month summed; the month of the reader's today by default.
+          schema:
+            $ref: "#/components/schemas/Month"
+        - name: asOf
+          in: query
+          required: false
+          description: |
+            The client's local today, held within a day of today in UTC. Today in UTC when
+            absent.
+          schema:
+            $ref: "#/components/schemas/Date"
+      responses:
+        "200":
+          description: "The summary (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Summary"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/budgets:
+    get:
+      tags: [budgets]
+      summary: List the budgets of a month
+      description: |
+        The whole list (one per expense category at most) with what each spent and has
+        scheduled, and the totals by currency, after the occurrences of the recurrences due up
+        to the reader's today are created and the budgets carried over to the reader's month.
+        A month after the reader's is a projection of the reader's month: no ids, what is
+        already spent in it.
+      operationId: listBudgets
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: month
+          in: query
+          required: false
+          description: The month; the month of the reader's today by default.
+          schema:
+            $ref: "#/components/schemas/Month"
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: "The budgets (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BudgetMonth"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags: [budgets]
+      summary: Create a budget
+      description: |
+        For an expense category of the caller (`categoryId: invalid` otherwise,
+        `kind_mismatch` for an income category), in the reader's month or one gone by
+        (`month: out_of_range` for a later one). A budget created already past its warning
+        share or its limit sends no alert for what it is already past.
+      operationId: createBudget
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BudgetCreate"
+      responses:
+        "201":
+          description: Created.
+          headers:
+            Location:
+              description: The path of the new budget.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Budget"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/BudgetExists"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/budgets/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [budgets]
+      summary: Read a budget
+      operationId: getBudget
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: "The budget with its usage (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Budget"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [budgets]
+      summary: Change a budget
+      description: |
+        Changes the limit or the warning share. `categoryId`, `month` and `currency` are not
+        fields: sending them answers `400`. The alerts follow silently: those now crossed send
+        nothing, those no longer crossed (a limit raised) alert again when spending crosses
+        them. A budget of the reader's month carries the change on to the next months.
+      operationId: updateBudget
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BudgetPatch"
+      responses:
+        "200":
+          description: The budget after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Budget"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [budgets]
+      summary: Delete a budget
+      description: |
+        Deletes the budget of its month; a budget of the reader's month is not carried over
+        to the next months either.
+      operationId: deleteBudget
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Deleted.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/investments:
+    get:
+      tags: [investments]
+      summary: List the portfolio
+      description: |
+        Every investment of the caller, oldest first, with its position, and the totals by
+        currency (no conversion) with the value by type.
+      operationId: listInvestments
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "The portfolio (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Portfolio"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags: [investments]
+      summary: Create an investment
+      description: |
+        `accountId`, when given, names one of the caller's accounts in the same currency, not
+        a credit card and not archived (`invalid`, `currency_mismatch`, `archived`).
+      operationId: createInvestment
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvestmentCreate"
+      responses:
+        "201":
+          description: Created, with an empty position.
+          headers:
+            Location:
+              description: The path of the new investment.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Investment"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/LimitReached"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/investments/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [investments]
+      summary: Read an investment
+      operationId: getInvestment
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "The investment with its position (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Investment"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [investments]
+      summary: Change an investment
+      description: |
+        `""` clears the ticker or the account. `mode` and `currency` are not fields: sending
+        them answers `400`. Only an account the patch moves to is checked.
+      operationId: updateInvestment
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvestmentPatch"
+      responses:
+        "200":
+          description: The investment after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Investment"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [investments]
+      summary: Delete an investment
+      description: Deletes the investment and its movements; their income leaves the dashboard.
+      operationId: deleteInvestment
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Deleted.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/investments/{id}/movements:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [investments]
+      summary: List the movements of an investment
+      description: Newest day first, then the newest movement, in pages.
+      operationId: listMovements
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: type
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/MovementType"
+        - name: limit
+          in: query
+          required: false
+          description: 1 to 100; 50 by default.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - name: cursor
+          in: query
+          required: false
+          description: The `nextCursor` of the previous page.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "One page (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MovementPage"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags: [investments]
+      summary: Record a movement
+      description: |
+        The fields depend on `type` and on the investment's `mode` (see the table above). The
+        day is at most the reader's today (`date: out_of_range`). A sale of more units than
+        held on its day answers `quantity: exceeds_position`; a sum past its bounds
+        `amount: out_of_range`. An `income` needs an income category of the caller
+        (`categoryId: invalid`, `kind_mismatch`).
+      operationId: createMovement
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MovementCreate"
+      responses:
+        "201":
+          description: Created.
+          headers:
+            Location:
+              description: The path of the new movement.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Movement"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/LimitReached"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/investments/{id}/movements/{movementId}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: movementId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [investments]
+      summary: Read a movement
+      description: Only through its own investment; any other answers `404`.
+      operationId: getMovement
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "The movement (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Movement"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      tags: [investments]
+      summary: Change a movement
+      description: |
+        The fields its type takes; `type` is not a field (`400`). A change that leaves a later
+        sale with more units than held answers `quantity: exceeds_position`.
+      operationId: updateMovement
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AsOf"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MovementPatch"
+      responses:
+        "200":
+          description: The movement after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Movement"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags: [investments]
+      summary: Delete a movement
+      operationId: deleteMovement
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Deleted.
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ExceedsPosition"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/reports/summary:
+    get:
+      tags: [reports]
+      summary: Report a period
+      description: |
+        The caller's whole months from `from` through `to`, by currency: income, expense, net
+        and savings rate, each month with its net worth, the categories (beside the period of
+        the same length before), the accounts and the tags. The occurrences of the recurrences
+        due up to the reader's today are created first. Its own budget applies on top of the
+        per-user one.
+      operationId: reportSummary
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: from
+          in: query
+          required: false
+          description: The first month; 11 months before `to` by default.
+          schema:
+            $ref: "#/components/schemas/Month"
+        - name: to
+          in: query
+          required: false
+          description: |
+            The last month; the month of the reader's today by default (or `from`, when that
+            comes later). At most 60 months from `from` (`to: out_of_range`), not before it
+            (`to: invalid`).
+          schema:
+            $ref: "#/components/schemas/Month"
+        - name: asOf
+          in: query
+          required: false
+          description: |
+            The client's local today, held within a day of today in UTC. Today in UTC when
+            absent.
+          schema:
+            $ref: "#/components/schemas/Date"
+      responses:
+        "200":
+          description: "The report (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/reports/export:
+    get:
+      tags: [reports]
+      summary: Export the transactions
+      description: |
+        Every transaction the filters select (those of `GET /transactions`), newest day first,
+        as a CSV attachment in the layout of the caller's language (see Reports above). The
+        occurrences of the recurrences due up to the reader's today are created first. The
+        file is streamed: a failure after it started aborts the response, so a download that
+        does not finish is incomplete. Each export is audited (`transactions_exported`) and has
+        its own budget on top of the per-user one.
+      operationId: exportTransactions
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: format
+          in: query
+          required: true
+          description: "`csv` (`format: required`, `format: invalid` otherwise; the app renders the PDFs)."
+          schema:
+            type: string
+            enum: [csv]
+        - $ref: "#/components/parameters/TransactionFrom"
+        - $ref: "#/components/parameters/TransactionTo"
+        - $ref: "#/components/parameters/TransactionAccountId"
+        - $ref: "#/components/parameters/TransactionCategoryId"
+        - $ref: "#/components/parameters/TransactionKind"
+        - $ref: "#/components/parameters/TransactionTag"
+        - $ref: "#/components/parameters/TransactionSearch"
+        - $ref: "#/components/parameters/TransactionInvoice"
+        - $ref: "#/components/parameters/TransactionInstallmentGroupId"
+        - $ref: "#/components/parameters/TransactionRecurrenceId"
+        - $ref: "#/components/parameters/AsOf"
+      responses:
+        "200":
+          description: |
+            The file (`Cache-Control: no-store`), named after the reader's today. Columns: day,
+            kind, description, category, account, amount, currency, destination account,
+            destination amount, destination currency, tags, installment (`3/10`) and card
+            invoice.
+          headers:
+            Content-Disposition:
+              description: '`attachment; filename="monthra-transactions-YYYY-MM-DD.csv"`'
+              schema:
+                type: string
+          content:
+            text/csv:
+              schema:
+                type: string
+              examples:
+                pt-BR:
+                  value: |
+                    Data;Tipo;Descrição;Categoria;Conta;Valor;Moeda;Conta de destino;Valor de destino;Moeda de destino;Tags;Parcela;Fatura do cartão
+                    08/11/2026;Despesa;Café;Restaurantes;Cartão;-12,50;BRL;;;;trabalho;;12/2026
+                en-US:
+                  value: |
+                    Date,Type,Description,Category,Account,Amount,Currency,Destination account,Destination amount,Destination currency,Tags,Installment,Card invoice
+                    2026-11-08,Expense,Coffee,Dining out,Card,-12.50,BRL,,,,work,,2026-12
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+components:
+  parameters:
+    AsOf:
+      name: asOf
+      in: query
+      required: false
+      description: |
+        The client's local today: `balance` counts the transactions up to it, and the
+        occurrences of the recurrences due up to it are created first (never more than a day
+        from today in UTC). Today in UTC when absent.
+      schema:
+        $ref: "#/components/schemas/Date"
+    TransactionFrom:
+      name: from
+      in: query
+      required: false
+      description: First day included.
+      schema:
+        $ref: "#/components/schemas/Date"
+    TransactionTo:
+      name: to
+      in: query
+      required: false
+      description: "Last day included; not before `from` (`to: invalid`)."
+      schema:
+        $ref: "#/components/schemas/Date"
+    TransactionAccountId:
+      name: accountId
+      in: query
+      required: false
+      description: The account's transactions and the transfers it received.
+      schema:
+        type: string
+    TransactionCategoryId:
+      name: categoryId
+      in: query
+      required: false
+      schema:
+        type: string
+    TransactionKind:
+      name: kind
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [expense, income, transfer]
+    TransactionTag:
+      name: tag
+      in: query
+      required: false
+      description: One tag, matched ignoring case.
+      schema:
+        type: string
+        maxLength: 30
+    TransactionSearch:
+      name: q
+      in: query
+      required: false
+      description: Text the description contains, ignoring case and accents (`cafe` finds `Café`).
+      schema:
+        type: string
+        maxLength: 100
+    TransactionInvoice:
+      name: invoice
+      in: query
+      required: false
+      description: |
+        One invoice of the card `accountId` (required with it: `accountId: required`): its
+        charges, credits and the payments to it.
+      schema:
+        $ref: "#/components/schemas/Month"
+    TransactionInstallmentGroupId:
+      name: installmentGroupId
+      in: query
+      required: false
+      description: The installments of one purchase (`installment.groupId`).
+      schema:
+        type: string
+    TransactionRecurrenceId:
+      name: recurrenceId
+      in: query
+      required: false
+      description: The occurrences of one recurrence (`recurrence.id`).
+      schema:
+        type: string
+    EditScope:
+      name: scope
+      in: query
+      required: false
+      description: |
+        How far the change reaches on an installment: `this` one, it and the `future` ones
+        (numbered after it), or `all` of the purchase; on an occurrence, it and the later
+        occurrences of its recurrence (by their rule day) or all of them, and the recurrence.
+        Outside a series, the transaction alone. An unknown value answers `422`
+        (`scope: invalid`).
+      schema:
+        type: string
+        enum: [this, future, all]
+        default: this
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Native clients. Never sent together with the access cookie.
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: __Host-monthra_at
+      description: Browsers (`monthra_at` locally). Mutating requests also need `X-CSRF-Token`.
+  headers:
+    X-Request-ID:
+      description: Request id, echoed from a well-formed incoming header or generated.
+      schema:
+        type: string
+    RateLimit-Limit:
+      description: Requests allowed in the budget's window.
+      schema:
+        type: integer
+    RateLimit-Remaining:
+      description: Requests left in the budget.
+      schema:
+        type: integer
+    RateLimit-Reset:
+      description: Seconds until the budget is full again.
+      schema:
+        type: integer
+    Retry-After:
+      description: Seconds to wait before retrying.
+      schema:
+        type: integer
+  responses:
+    Session:
+      description: |
+        Signed in. Browsers get `__Host-monthra_at` and `__Secure-monthra_rt` cookies and only
+        the lifetimes in the body; native clients get the tokens too.
+      headers:
+        Set-Cookie:
+          description: Browsers only. The access and refresh cookies (`HttpOnly`, `SameSite=Strict`).
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Session"
+    Unauthorized:
+      description: Missing, invalid, expired or revoked credentials (`unauthorized`, `ambiguous_credentials`).
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    AuthForbidden:
+      description: |
+        `email_not_verified` (login with the right password on an unconfirmed account),
+        `captcha_required`, `captcha_invalid`, or a CSRF guard rejection.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    MFAForbidden:
+      description: |
+        The password asked again is wrong (`password_incorrect`), the code is wrong or was
+        already used (`mfa_code_invalid`), or a CSRF guard rejection. The session stays valid.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    MFAConflict:
+      description: |
+        `mfa_already_enabled` (setup or enable while on), `mfa_not_enabled` (disable or new
+        recovery codes while off) or `mfa_setup_required` (no setup to confirm, or it expired).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    TokenInvalid:
+      description: The link is unknown, used or expired (`token_invalid`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    UnsupportedMediaType:
+      description: The body is not `application/json` (`unsupported_media_type`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ValidationFailed:
+      description: |
+        Invalid fields (`validation_failed`), listed in `errors` with codes `required`,
+        `invalid`, `too_short`, `too_long`, `out_of_range` (an amount or a day outside its
+        bounds), `breached`, `archived` (an archived account takes no new transactions),
+        `kind_mismatch` (a category of the other kind), `currency_mismatch` (an account in
+        another currency) or `exceeds_position` (a sale of more units than held). Nested fields
+        are dotted
+        (`card.closingDay`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: |
+        Not one of the caller's records (`not_found`): another user's record answers exactly
+        like one that does not exist.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    LimitReached:
+      description: The caller already holds the maximum number of these records (`limit_reached`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    AccountInUse:
+      description: |
+        The account has transactions (`account_in_use`): archive it instead. Or a recurrence
+        names it (`used_by_recurrence`): end the recurrence or move it to another account.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    CategoryInUse:
+      description: |
+        The category has transactions or investment income (`category_in_use`), or a
+        recurrence names it (`used_by_recurrence`); pass `reassignTo` to move them.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    UsedByRecurrence:
+      description: |
+        An active recurrence names the account (`used_by_recurrence`): end the recurrence or
+        move it to another account before archiving this one.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    BudgetExists:
+      description: The category already has a budget in the month (`budget_exists`); change its limit instead.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ExceedsPosition:
+      description: |
+        Without the movement, a later sale would sell more units than held
+        (`exceeds_position`): change or delete that sale first.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Forbidden:
+      description: |
+        Rejected by the CSRF guard: `origin_not_allowed`, `csrf_invalid` or
+        `ambiguous_credentials`.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/X-Request-ID"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    TooManyRequests:
+      description: The rate limit budget is spent (`rate_limited`).
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/Retry-After"
+        RateLimit-Limit:
+          $ref: "#/components/headers/RateLimit-Limit"
+        RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimit-Remaining"
+        RateLimit-Reset:
+          $ref: "#/components/headers/RateLimit-Reset"
+        X-Request-ID:
+          $ref: "#/components/headers/X-Request-ID"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ServiceUnavailable:
+      description: A dependency is unavailable.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/X-Request-ID"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [name, email, password]
+      properties:
+        name:
+          type: string
+          description: Display name, 1 to 100 characters.
+          maxLength: 100
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          minLength: 10
+          maxLength: 1024
+          format: password
+        captchaToken:
+          type: string
+          maxLength: 2048
+          description: |
+            Turnstile token, when `captcha_required` asked for one, from a widget rendered with
+            `action: register`. Tokens work once and expire after 300 seconds.
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+        captchaToken:
+          type: string
+          maxLength: 2048
+          description: |
+            Turnstile token, when `captcha_required` asked for one, from a widget rendered with
+            `action: login`. Tokens work once and expire after 300 seconds.
+    TokenRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          description: The token from the link fragment.
+    EmailRequest:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+    ResetPasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [token, password]
+      properties:
+        token:
+          type: string
+          description: The token from the link fragment.
+        password:
+          type: string
+          minLength: 10
+          maxLength: 1024
+          format: password
+    MFAChallenge:
+      type: object
+      required: [mfaRequired, mfaToken, expiresIn]
+      properties:
+        mfaRequired:
+          type: boolean
+          const: true
+        mfaToken:
+          type: string
+          description: Send it to `/auth/mfa/verify` with a code. Single use.
+        expiresIn:
+          type: integer
+          description: Seconds left to answer (300).
+    MFAVerifyRequest:
+      type: object
+      additionalProperties: false
+      required: [mfaToken, code]
+      properties:
+        mfaToken:
+          type: string
+        code:
+          type: string
+          description: A 6-digit TOTP code, or a recovery code (hyphens, spaces and case are ignored).
+          examples: ["123456", "abcd-efgh-ijkl-mnop"]
+    MFASetupRequest:
+      type: object
+      additionalProperties: false
+      required: [password]
+      properties:
+        password:
+          type: string
+          format: password
+    MFASetup:
+      type: object
+      required: [secret, otpauthUri, expiresIn]
+      properties:
+        secret:
+          type: string
+          description: Base32 secret, for typing into the app by hand.
+        otpauthUri:
+          type: string
+          description: "`otpauth://totp/...` URI, to show as a QR code."
+        expiresIn:
+          type: integer
+          description: Seconds left to confirm the setup.
+    MFAEnableRequest:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code:
+          type: string
+          description: The current 6-digit code from the app.
+    RecoveryCodes:
+      type: object
+      required: [recoveryCodes]
+      properties:
+        recoveryCodes:
+          type: array
+          minItems: 10
+          maxItems: 10
+          items:
+            type: string
+            examples: ["abcd-efgh-ijkl-mnop"]
+    MFADisableRequest:
+      type: object
+      additionalProperties: false
+      required: [password, code]
+      properties:
+        password:
+          type: string
+          format: password
+        code:
+          type: string
+          description: A TOTP code or a recovery code.
+    MFARecoveryCodesRequest:
+      type: object
+      additionalProperties: false
+      required: [password, code]
+      properties:
+        password:
+          type: string
+          format: password
+        code:
+          type: string
+          description: A TOTP code or a recovery code.
+    RefreshRequest:
+      type: object
+      additionalProperties: false
+      required: [refreshToken]
+      properties:
+        refreshToken:
+          type: string
+    Session:
+      type: object
+      required: [expiresIn, refreshExpiresIn]
+      properties:
+        tokenType:
+          type: string
+          enum: [Bearer]
+          description: Native clients only.
+        accessToken:
+          type: string
+          description: Native clients only.
+        refreshToken:
+          type: string
+          description: Native clients only.
+        expiresIn:
+          type: integer
+          description: Seconds until the access token expires.
+        refreshExpiresIn:
+          type: integer
+          description: Seconds until the refresh token expires.
+    Me:
+      type: object
+      required: [id, name, email, emailVerified, mfa, preferences, createdAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        emailVerified:
+          type: boolean
+        mfa:
+          type: object
+          required: [enabled, recoveryCodesRemaining]
+          properties:
+            enabled:
+              type: boolean
+            recoveryCodesRemaining:
+              type: integer
+              description: Unused recovery codes (0 while two-step verification is off).
+        preferences:
+          $ref: "#/components/schemas/Preferences"
+        createdAt:
+          type: string
+          format: date-time
+    UpdateMeRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+    Preferences:
+      type: object
+      required: [locale, theme, currency, budgetAlerts]
+      properties:
+        locale:
+          type: string
+          enum: [pt-BR, es-ES, en-US]
+        theme:
+          type: string
+          enum: [system, light, dark]
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        budgetAlerts:
+          type: boolean
+          description: Sends the budget alert emails (on by default); budget statuses show either way.
+    PreferencesPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        locale:
+          type: [string, "null"]
+          enum: [pt-BR, es-ES, en-US, null]
+        theme:
+          type: [string, "null"]
+          enum: [system, light, dark, null]
+        currency:
+          type: [string, "null"]
+          enum: [BRL, USD, EUR, null]
+        budgetAlerts:
+          type: [boolean, "null"]
+    ChangePasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword:
+          type: string
+          format: password
+        newPassword:
+          type: string
+          format: password
+          minLength: 10
+          maxLength: 1024
+    DeleteAccountRequest:
+      type: object
+      additionalProperties: false
+      required: [password]
+      properties:
+        password:
+          type: string
+          format: password
+        code:
+          type: string
+          description: A TOTP or recovery code; required when two-step verification is on.
+    ExportDataRequest:
+      type: object
+      additionalProperties: false
+      required: [password]
+      properties:
+        password:
+          type: string
+          format: password
+        code:
+          type: string
+          description: A TOTP or recovery code; required when two-step verification is on.
+    SessionList:
+      type: object
+      required: [sessions]
+      properties:
+        sessions:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [id, createdAt, lastUsedAt, expiresAt, userAgent, ip, current]
+            properties:
+              id:
+                type: string
+              createdAt:
+                type: string
+                format: date-time
+              lastUsedAt:
+                type: string
+                format: date-time
+              expiresAt:
+                type: string
+                format: date-time
+              userAgent:
+                type: string
+                description: As sent at sign-in, cut to 256 bytes.
+              ip:
+                type: string
+              current:
+                type: boolean
+                description: The session of this request.
+    CardSettings:
+      type: object
+      additionalProperties: false
+      required: [closingDay, dueDay]
+      properties:
+        closingDay:
+          type: integer
+          minimum: 1
+          maximum: 31
+          description: Day of the month the statement closes; in a shorter month, its last day.
+        dueDay:
+          type: integer
+          minimum: 1
+          maximum: 31
+          description: Day of the month the statement falls due; in a shorter month, its last day.
+        limit:
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
+          maximum: 10000000000000
+          description: Credit limit in minor units, when set.
+    AccountCreate:
+      type: object
+      additionalProperties: false
+      required: [name, type, currency]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        type:
+          type: string
+          enum: [checking, savings, credit_card, cash, brokerage]
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+          description: Fixed for the life of the account. Clients usually suggest the preferred currency.
+        initialBalance:
+          type: integer
+          format: int64
+          default: 0
+          minimum: -10000000000000
+          maximum: 10000000000000
+          description: Balance before any transaction, in minor units. Negative for an overdraft or a card's debt.
+        card:
+          description: Required for `credit_card`, refused for every other type.
+          oneOf:
+            - $ref: "#/components/schemas/CardSettings"
+            - type: "null"
+    AccountPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        initialBalance:
+          type: integer
+          format: int64
+          minimum: -10000000000000
+          maximum: 10000000000000
+        card:
+          description: Credit cards only. Replaces the whole settings.
+          $ref: "#/components/schemas/CardSettings"
+        archived:
+          type: boolean
+    Account:
+      type: object
+      required: [id, name, type, currency, initialBalance, balance, projectedBalance, card, source, archived, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        type:
+          type: string
+          enum: [checking, savings, credit_card, cash, brokerage]
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        initialBalance:
+          type: integer
+          format: int64
+          description: In minor units of `currency`.
+        balance:
+          type: integer
+          format: int64
+          description: The initial balance plus the transactions up to `asOf`, in minor units.
+        projectedBalance:
+          type: integer
+          format: int64
+          description: The initial balance plus every transaction, future ones included.
+        card:
+          oneOf:
+            - $ref: "#/components/schemas/CardSettings"
+            - type: "null"
+        source:
+          type: string
+          enum: [manual, open_finance]
+        archived:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    AccountList:
+      type: object
+      required: [accounts]
+      properties:
+        accounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Account"
+    CategoryIcon:
+      type: string
+      maxLength: 64
+      pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+      description: A Lucide icon name in kebab-case. Clients show a generic icon for a name they do not know.
+      examples: [shopping-cart]
+    CategoryColor:
+      type: string
+      pattern: "^#[0-9A-Fa-f]{6}$"
+      description: "`#RRGGBB`; answered in upper case."
+      examples: ["#1E6B52"]
+    CategoryCreate:
+      type: object
+      additionalProperties: false
+      required: [name, kind, icon, color]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 50
+        kind:
+          type: string
+          enum: [expense, income]
+          description: Fixed for the life of the category.
+        icon:
+          $ref: "#/components/schemas/CategoryIcon"
+        color:
+          $ref: "#/components/schemas/CategoryColor"
+    CategoryPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 50
+        icon:
+          $ref: "#/components/schemas/CategoryIcon"
+        color:
+          $ref: "#/components/schemas/CategoryColor"
+    Category:
+      type: object
+      required: [id, name, kind, icon, color, defaultKey, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          description: The owner's name, or the default's name in the caller's language until renamed.
+        kind:
+          type: string
+          enum: [expense, income]
+        icon:
+          $ref: "#/components/schemas/CategoryIcon"
+        color:
+          $ref: "#/components/schemas/CategoryColor"
+        defaultKey:
+          type: [string, "null"]
+          description: The default category this one was created from, or null for the owner's own.
+          enum:
+            - housing
+            - groceries
+            - dining
+            - transport
+            - health
+            - education
+            - leisure
+            - shopping
+            - utilities
+            - subscriptions
+            - personal_care
+            - pets
+            - travel
+            - taxes_fees
+            - gifts_donations
+            - other_expense
+            - salary
+            - side_income
+            - investment_income
+            - refunds
+            - gifts_received
+            - other_income
+            - null
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    CategoryList:
+      type: object
+      required: [categories]
+      properties:
+        categories:
+          type: array
+          items:
+            $ref: "#/components/schemas/Category"
+    Date:
+      type: string
+      format: date
+      description: A civil day, `YYYY-MM-DD`, from 1900-01-01 to 2100-12-31; no time, no zone.
+      examples: ["2026-11-30"]
+    Month:
+      type: string
+      pattern: "^[0-9]{4}-[0-9]{2}$"
+      description: A civil month, `YYYY-MM`, from 1900-01 to 2100-12.
+      examples: ["2026-12"]
+    Amount:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 10000000000000
+      description: Positive, in minor units (cents) of the account's currency.
+    Tags:
+      type: array
+      maxItems: 10
+      items:
+        type: string
+        minLength: 1
+        maxLength: 30
+      description: Answered in lower case, without repeats, in the order given.
+    TransactionCreate:
+      type: object
+      additionalProperties: false
+      required: [kind, accountId, amount, date]
+      properties:
+        kind:
+          type: string
+          enum: [expense, income, transfer]
+          description: Fixed for the life of the transaction.
+        accountId:
+          type: string
+          description: Where an expense left or an income arrived; the source of a transfer.
+        categoryId:
+          type: string
+          description: Required on expenses and income (a category of the same kind); refused on transfers.
+        toAccountId:
+          type: string
+          description: Transfers only, and required there; another account than `accountId`.
+        amount:
+          $ref: "#/components/schemas/Amount"
+        toAmount:
+          type: [integer, "null"]
+          format: int64
+          minimum: 1
+          maximum: 10000000000000
+          description: |
+            Transfers only: what arrived, in minor units of the destination's currency. Required
+            between two currencies; between accounts of one currency it equals `amount`.
+        date:
+          $ref: "#/components/schemas/Date"
+        invoiceMonth:
+          allOf:
+            - $ref: "#/components/schemas/Month"
+          description: |
+            A credit card `accountId` only (`invalid` otherwise): the invoice of the
+            transaction, within 12 months of the one its day picks (`out_of_range`). Absent, the
+            day picks it.
+        toInvoiceMonth:
+          allOf:
+            - $ref: "#/components/schemas/Month"
+          description: |
+            A transfer to a credit card only: the invoice it pays, within 12 months of the
+            default. Absent, the last invoice closed on its day.
+        description:
+          type: string
+          maxLength: 200
+        tags:
+          $ref: "#/components/schemas/Tags"
+        installments:
+          type: integer
+          minimum: 2
+          maximum: 48
+          description: |
+            Expenses only (`invalid` otherwise): splits `amount`, the total, into that many
+            monthly installments, at least one minor unit each (`out_of_range` otherwise).
+    TransactionPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        accountId:
+          type: string
+        categoryId:
+          type: string
+          description: Expenses and income only.
+        toAccountId:
+          type: string
+          description: Transfers only.
+        amount:
+          $ref: "#/components/schemas/Amount"
+        toAmount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 10000000000000
+          description: Transfers only.
+        date:
+          $ref: "#/components/schemas/Date"
+          description: On a credit card, a new day picks the invoice again unless `invoiceMonth` is given.
+        invoiceMonth:
+          type: string
+          description: A credit card leg only; an empty string picks the invoice from the day again.
+        toInvoiceMonth:
+          type: string
+          description: A transfer to a credit card only; an empty string picks the default again.
+        description:
+          type: string
+          maxLength: 200
+          description: An empty string clears it.
+        tags:
+          $ref: "#/components/schemas/Tags"
+    Transaction:
+      type: object
+      required: [id, kind, accountId, currency, categoryId, toAccountId, toCurrency, amount, toAmount, date, invoiceMonth, toInvoiceMonth, description, tags, installment, recurrence, source, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [expense, income, transfer]
+        accountId:
+          type: string
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+          description: The currency of `accountId`, which `amount` is in.
+        categoryId:
+          type: [string, "null"]
+          description: Null on transfers.
+        toAccountId:
+          type: [string, "null"]
+          description: Null except on transfers.
+        toCurrency:
+          type: [string, "null"]
+          enum: [BRL, USD, EUR, null]
+        amount:
+          $ref: "#/components/schemas/Amount"
+        toAmount:
+          type: [integer, "null"]
+          format: int64
+          description: What a transfer added to `toAccountId`, in minor units of `toCurrency`.
+        date:
+          $ref: "#/components/schemas/Date"
+        invoiceMonth:
+          type: [string, "null"]
+          description: The invoice of a transaction on a credit card (`YYYY-MM`); null otherwise.
+          examples: ["2026-12"]
+        toInvoiceMonth:
+          type: [string, "null"]
+          description: The invoice a transfer to a credit card pays; null otherwise.
+        description:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        installment:
+          oneOf:
+            - $ref: "#/components/schemas/Installment"
+            - type: "null"
+          description: Null outside an installment purchase.
+        recurrence:
+          oneOf:
+            - $ref: "#/components/schemas/RecurrenceLink"
+            - type: "null"
+          description: Null except on the occurrences of a recurrence.
+        source:
+          type: string
+          enum: [manual, open_finance]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    Installment:
+      type: object
+      required: [groupId, number, count]
+      properties:
+        groupId:
+          type: string
+          description: The same on every installment of a purchase.
+        number:
+          type: integer
+          minimum: 1
+          description: From 1; never renumbered.
+        count:
+          type: integer
+          minimum: 2
+          maximum: 48
+    RecurrenceLink:
+      type: object
+      required: [id, occurrenceDate]
+      properties:
+        id:
+          type: string
+          description: The recurrence that created the transaction.
+        occurrenceDate:
+          $ref: "#/components/schemas/Date"
+          description: The day its rule gave it; it stays when the transaction's `date` is edited.
+    RecurrenceCreate:
+      type: object
+      additionalProperties: false
+      required: [kind, accountId, amount, frequency, startDate]
+      properties:
+        kind:
+          type: string
+          enum: [expense, income, transfer]
+          description: Fixed for the life of the recurrence.
+        accountId:
+          type: string
+          description: An active account of the caller, as on a transaction.
+        categoryId:
+          type: string
+          description: Required on expenses and income (a category of the same kind); refused on transfers.
+        toAccountId:
+          type: string
+          description: Transfers only, and required there.
+        amount:
+          $ref: "#/components/schemas/Amount"
+        toAmount:
+          type: [integer, "null"]
+          format: int64
+          minimum: 1
+          maximum: 10000000000000
+          description: Transfers between two currencies only, as on a transaction.
+        description:
+          type: string
+          maxLength: 200
+        tags:
+          $ref: "#/components/schemas/Tags"
+        frequency:
+          type: string
+          enum: [daily, weekly, monthly, yearly]
+        interval:
+          type: integer
+          minimum: 1
+          maximum: 99
+          default: 1
+          description: Every that many days, weeks, months or years.
+        startDate:
+          $ref: "#/components/schemas/Date"
+          description: The first occurrence; in the past, the history is created at once.
+        endDate:
+          $ref: "#/components/schemas/Date"
+          description: The last day an occurrence may fall on; not before `startDate` (`invalid`).
+        count:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          description: "Ends after that many occurrences, instead of `endDate` (`count: invalid` with both)."
+    RecurrencePatch:
+      type: object
+      additionalProperties: false
+      description: |
+        Changes the occurrences not created yet only. A field sent with the value it already
+        has changes nothing, so a client may send its whole form.
+      properties:
+        accountId:
+          type: string
+        categoryId:
+          type: string
+          description: Expenses and income only.
+        toAccountId:
+          type: string
+          description: Transfers only.
+        amount:
+          $ref: "#/components/schemas/Amount"
+        toAmount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 10000000000000
+          description: Transfers only.
+        description:
+          type: string
+          maxLength: 200
+          description: An empty string clears it.
+        tags:
+          $ref: "#/components/schemas/Tags"
+        frequency:
+          type: string
+          enum: [daily, weekly, monthly, yearly]
+        interval:
+          type: integer
+          minimum: 1
+          maximum: 99
+        startDate:
+          $ref: "#/components/schemas/Date"
+          description: |
+            Where the rule counts from; after `lastDate` (`out_of_range`), so the series never
+            covers again the days it gave.
+        endDate:
+          type: string
+          description: |
+            A day not before `startDate`, or an empty string for no end. A later end brings an
+            ended recurrence back (its account must be active: `accountId: archived`).
+    Recurrence:
+      type: object
+      required: [id, kind, accountId, currency, categoryId, toAccountId, toCurrency, amount, toAmount, description, tags, frequency, interval, startDate, endDate, nextDate, lastDate, source, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [expense, income, transfer]
+        accountId:
+          type: string
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        categoryId:
+          type: [string, "null"]
+          description: Null on transfers.
+        toAccountId:
+          type: [string, "null"]
+          description: Null except on transfers.
+        toCurrency:
+          type: [string, "null"]
+          enum: [BRL, USD, EUR, null]
+        amount:
+          $ref: "#/components/schemas/Amount"
+        toAmount:
+          type: [integer, "null"]
+          format: int64
+        description:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        frequency:
+          type: string
+          enum: [daily, weekly, monthly, yearly]
+        interval:
+          type: integer
+        startDate:
+          $ref: "#/components/schemas/Date"
+        endDate:
+          type: [string, "null"]
+          format: date
+          description: Null with no end.
+        nextDate:
+          type: [string, "null"]
+          format: date
+          description: The next occurrence not created yet; null once the recurrence ended.
+        lastDate:
+          type: [string, "null"]
+          format: date
+          description: The last occurrence created; null before the first one.
+        source:
+          type: string
+          enum: [manual]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    RecurrenceList:
+      type: object
+      required: [recurrences]
+      properties:
+        recurrences:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/Recurrence"
+    UpcomingOccurrence:
+      type: object
+      required: [recurrenceId, date, kind, accountId, currency, categoryId, toAccountId, toCurrency, amount, toAmount, description, tags, invoiceMonth, toInvoiceMonth]
+      description: A transaction a recurrence will create, with the invoice its day falls in on a card.
+      properties:
+        recurrenceId:
+          type: string
+        date:
+          $ref: "#/components/schemas/Date"
+        kind:
+          type: string
+          enum: [expense, income, transfer]
+        accountId:
+          type: string
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        categoryId:
+          type: [string, "null"]
+        toAccountId:
+          type: [string, "null"]
+        toCurrency:
+          type: [string, "null"]
+          enum: [BRL, USD, EUR, null]
+        amount:
+          $ref: "#/components/schemas/Amount"
+        toAmount:
+          type: [integer, "null"]
+          format: int64
+        description:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        invoiceMonth:
+          type: [string, "null"]
+        toInvoiceMonth:
+          type: [string, "null"]
+    UpcomingList:
+      type: object
+      required: [occurrences]
+      properties:
+        occurrences:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/UpcomingOccurrence"
+    TransactionPage:
+      type: object
+      required: [transactions, nextCursor]
+      properties:
+        transactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Transaction"
+        nextCursor:
+          type: [string, "null"]
+          description: Pass it as `cursor` for the next page; null on the last one.
+    Summary:
+      type: object
+      required: [month, asOf, currencies, accounts]
+      properties:
+        month:
+          $ref: "#/components/schemas/Month"
+        asOf:
+          $ref: "#/components/schemas/Date"
+          description: The day the balances count up to.
+        currencies:
+          type: array
+          description: One per currency of the caller's accounts, alphabetically.
+          items:
+            $ref: "#/components/schemas/CurrencySummary"
+        accounts:
+          type: array
+          description: Every account (archived ones included), oldest first.
+          items:
+            $ref: "#/components/schemas/AccountBalance"
+    CurrencySummary:
+      type: object
+      required: [currency, income, expense, net, scheduled, balance, expensesByCategory, incomeByCategory, history]
+      description: Amounts in minor units of `currency`.
+      properties:
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        income:
+          type: integer
+          format: int64
+        expense:
+          type: integer
+          format: int64
+        net:
+          type: integer
+          format: int64
+          description: "`income - expense`."
+        scheduled:
+          type: object
+          required: [income, expense]
+          description: What the recurrences are still to create in the month.
+          properties:
+            income:
+              type: integer
+              format: int64
+            expense:
+              type: integer
+              format: int64
+        balance:
+          type: integer
+          format: int64
+          description: The net worth on `asOf`.
+        expensesByCategory:
+          type: array
+          description: The largest first.
+          items:
+            $ref: "#/components/schemas/CategoryTotal"
+        incomeByCategory:
+          type: array
+          description: The largest first.
+          items:
+            $ref: "#/components/schemas/CategoryTotal"
+        history:
+          type: array
+          minItems: 12
+          maxItems: 12
+          description: The 12 months up to `month`, oldest first.
+          items:
+            $ref: "#/components/schemas/SummaryPoint"
+    CategoryTotal:
+      type: object
+      required: [categoryId, amount, count]
+      properties:
+        categoryId:
+          type: string
+        amount:
+          type: integer
+          format: int64
+        count:
+          type: integer
+          description: How many transactions.
+    SummaryPoint:
+      type: object
+      required: [month, income, expense, netWorth]
+      properties:
+        month:
+          $ref: "#/components/schemas/Month"
+        income:
+          type: integer
+          format: int64
+        expense:
+          type: integer
+          format: int64
+        netWorth:
+          type: [integer, "null"]
+          format: int64
+          description: The balance at the end of the month (on `asOf` in its month); null after `asOf`.
+    AccountBalance:
+      type: object
+      required: [accountId, currency, balance]
+      properties:
+        accountId:
+          type: string
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        balance:
+          type: integer
+          format: int64
+          description: On `asOf`, in minor units of `currency`.
+    Invoice:
+      type: object
+      required: [month, closingDate, dueDate, status, currency, previousBalance, charges, credits, total, paid, remaining]
+      description: Amounts in minor units of `currency`.
+      properties:
+        month:
+          $ref: "#/components/schemas/Month"
+        closingDate:
+          $ref: "#/components/schemas/Date"
+        dueDate:
+          $ref: "#/components/schemas/Date"
+        status:
+          type: string
+          enum: [upcoming, open, closed, paid, overdue, carried_over]
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        previousBalance:
+          type: integer
+          format: int64
+          description: What the invoices before left unpaid, the opening debt included; negative is a credit.
+        charges:
+          type: integer
+          format: int64
+          description: Expenses and transfers out of the card.
+        credits:
+          type: integer
+          format: int64
+          description: Income on the card (refunds, cashback).
+        total:
+          type: integer
+          format: int64
+          description: "`previousBalance + charges - credits`."
+        paid:
+          type: integer
+          format: int64
+          description: What the payments to this invoice brought.
+        remaining:
+          type: integer
+          format: int64
+          description: "`total - paid`; it becomes the next invoice's `previousBalance`."
+    InvoiceList:
+      type: object
+      required: [invoices]
+      properties:
+        invoices:
+          type: array
+          items:
+            $ref: "#/components/schemas/Invoice"
+    BudgetCreate:
+      type: object
+      additionalProperties: false
+      required: [categoryId, currency, limit]
+      properties:
+        categoryId:
+          type: string
+          description: An expense category of the caller.
+        month:
+          allOf:
+            - $ref: "#/components/schemas/Month"
+          description: The reader's month by default; never a later one.
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+          description: Only the expenses in this currency count.
+        limit:
+          $ref: "#/components/schemas/Amount"
+        warnAt:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 100
+          description: The share of the limit, in percent, from which the budget warns; 80 by default.
+    BudgetPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        limit:
+          oneOf:
+            - $ref: "#/components/schemas/Amount"
+            - type: "null"
+        warnAt:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 100
+    Budget:
+      type: object
+      required: [id, categoryId, month, currency, limit, warnAt, spent, scheduled, remaining, status, createdAt, updatedAt]
+      properties:
+        id:
+          type: [string, "null"]
+          description: Null on a projected budget (a month still to start).
+        categoryId:
+          type: string
+        month:
+          $ref: "#/components/schemas/Month"
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        limit:
+          $ref: "#/components/schemas/Amount"
+        warnAt:
+          type: integer
+          minimum: 1
+          maximum: 100
+        spent:
+          type: integer
+          format: int64
+          description: The category's expenses in `currency` over the whole month.
+        scheduled:
+          type: integer
+          format: int64
+          description: What the recurrences are still to create in the month; not in `status`.
+        remaining:
+          type: integer
+          format: int64
+          description: "`limit` less `spent`; negative past the limit."
+        status:
+          type: string
+          enum: [ok, warning, exceeded]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    BudgetTotal:
+      type: object
+      required: [currency, limit, spent, scheduled, remaining]
+      properties:
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        limit:
+          type: integer
+          format: int64
+        spent:
+          type: integer
+          format: int64
+        scheduled:
+          type: integer
+          format: int64
+        remaining:
+          type: integer
+          format: int64
+    BudgetMonth:
+      type: object
+      required: [month, projected, budgets, totals]
+      properties:
+        month:
+          $ref: "#/components/schemas/Month"
+        projected:
+          type: boolean
+          description: A month still to start; its budgets are the reader's month's, with no ids.
+        budgets:
+          type: array
+          items:
+            $ref: "#/components/schemas/Budget"
+        totals:
+          type: array
+          description: By currency, in alphabetical order.
+          items:
+            $ref: "#/components/schemas/BudgetTotal"
+    Decimal:
+      type: string
+      pattern: "^[0-9]{1,11}(\\.[0-9]{1,8})?$"
+      description: A non-negative decimal with up to 8 places, never a number; at most 10000000000.
+      examples: ["0.01234567", "38.42"]
+    InvestmentType:
+      type: string
+      enum: [fixed_income, stock, real_estate_fund, etf, crypto, fund, pension, other]
+    InvestmentCreate:
+      type: object
+      additionalProperties: false
+      required: [name, type, currency]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        type:
+          $ref: "#/components/schemas/InvestmentType"
+        mode:
+          type: string
+          enum: [units, value]
+          description: Units for stock, real_estate_fund, etf and crypto by default; value for the rest.
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        ticker:
+          type: string
+          maxLength: 20
+          description: Stored in upper case; letters, digits, dots and dashes. Not checked against any exchange.
+        accountId:
+          type: string
+          description: The account the asset is kept at, for grouping only.
+    InvestmentPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: [string, "null"]
+        type:
+          oneOf:
+            - $ref: "#/components/schemas/InvestmentType"
+            - type: "null"
+        ticker:
+          type: [string, "null"]
+          description: '`""` clears it.'
+        accountId:
+          type: [string, "null"]
+          description: '`""` unlinks the account.'
+    Returns:
+      type: object
+      required: [value, invested, contributed, unrealizedGain, realizedGain, income, fees, totalReturn, returnBps]
+      properties:
+        value:
+          type: integer
+          format: int64
+          description: What it is worth now.
+        invested:
+          type: integer
+          format: int64
+          description: The cost of what is still held.
+        contributed:
+          type: integer
+          format: int64
+          description: Every buy, fees included.
+        unrealizedGain:
+          type: integer
+          format: int64
+          description: "`value` less `invested`."
+        realizedGain:
+          type: integer
+          format: int64
+          description: What the sales got back, less their fees, above the cost of what they sold.
+        income:
+          type: integer
+          format: int64
+        fees:
+          type: integer
+          format: int64
+          description: The fees charged apart from the trades.
+        totalReturn:
+          type: integer
+          format: int64
+          description: "`unrealizedGain` + `realizedGain` + `income` - `fees`."
+        returnBps:
+          type: [integer, "null"]
+          format: int64
+          description: "`totalReturn / contributed` in basis points (1234 is 12.34%); null with nothing contributed."
+    Position:
+      allOf:
+        - $ref: "#/components/schemas/Returns"
+        - type: object
+          required: [quantity, averagePrice, price, valuedOn]
+          properties:
+            quantity:
+              description: The units held; null by value.
+              oneOf:
+                - $ref: "#/components/schemas/Decimal"
+                - type: "null"
+            averagePrice:
+              description: The average cost of a unit held; null with none.
+              oneOf:
+                - $ref: "#/components/schemas/Decimal"
+                - type: "null"
+            price:
+              description: The last price of a unit (a valuation's or a trade's); null by value.
+              oneOf:
+                - $ref: "#/components/schemas/Decimal"
+                - type: "null"
+            valuedOn:
+              description: The day of the last quote; null before any.
+              oneOf:
+                - $ref: "#/components/schemas/Date"
+                - type: "null"
+    Investment:
+      type: object
+      required: [id, name, type, mode, currency, ticker, accountId, source, position, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        type:
+          $ref: "#/components/schemas/InvestmentType"
+        mode:
+          type: string
+          enum: [units, value]
+        currency:
+          type: string
+          enum: [BRL, USD, EUR]
+        ticker:
+          type: [string, "null"]
+        accountId:
+          type: [string, "null"]
+        source:
+          type: string
+          enum: [manual, open_finance]
+        position:
+          $ref: "#/components/schemas/Position"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    InvestmentTotal:
+      allOf:
+        - $ref: "#/components/schemas/Returns"
+        - type: object
+          required: [currency, byType]
+          properties:
+            currency:
+              type: string
+              enum: [BRL, USD, EUR]
+            byType:
+              type: array
+              description: The value by type, the largest first.
+              items:
+                type: object
+                required: [type, value]
+                properties:
+                  type:
+                    $ref: "#/components/schemas/InvestmentType"
+                  value:
+                    type: integer
+                    format: int64
+    Portfolio:
+      type: object
+      required: [investments, totals]
+      properties:
+        investments:
+          type: array
+          items:
+            $ref: "#/components/schemas/Investment"
+        totals:
+          type: array
+          description: By currency, in alphabetical order.
+          items:
+            $ref: "#/components/schemas/InvestmentTotal"
+    MovementType:
+      type: string
+      enum: [buy, sell, income, fee, valuation]
+    MovementCreate:
+      type: object
+      additionalProperties: false
+      required: [type, date]
+      properties:
+        type:
+          $ref: "#/components/schemas/MovementType"
+        date:
+          $ref: "#/components/schemas/Date"
+        quantity:
+          $ref: "#/components/schemas/Decimal"
+        price:
+          $ref: "#/components/schemas/Decimal"
+        amount:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 10000000000000
+          description: In minor units; above zero but on a valuation.
+        fees:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 10000000000000
+        categoryId:
+          type: string
+          description: An income category of the caller (income only).
+    MovementPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        date:
+          oneOf:
+            - $ref: "#/components/schemas/Date"
+            - type: "null"
+        quantity:
+          oneOf:
+            - $ref: "#/components/schemas/Decimal"
+            - type: "null"
+        price:
+          oneOf:
+            - $ref: "#/components/schemas/Decimal"
+            - type: "null"
+        amount:
+          type: [integer, "null"]
+          format: int64
+        fees:
+          type: [integer, "null"]
+          format: int64
+        categoryId:
+          type: [string, "null"]
+    Movement:
+      type: object
+      required: [id, investmentId, type, date, quantity, price, amount, fees, categoryId, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        investmentId:
+          type: string
+        type:
+          $ref: "#/components/schemas/MovementType"
+        date:
+          $ref: "#/components/schemas/Date"
+        quantity:
+          oneOf:
+            - $ref: "#/components/schemas/Decimal"
+            - type: "null"
+        price:
+          oneOf:
+            - $ref: "#/components/schemas/Decimal"
+            - type: "null"
+        amount:
+          type: [integer, "null"]
+          format: int64
+        fees:
+          type: [integer, "null"]
+          format: int64
+        categoryId:
+          type: [string, "null"]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    MovementPage:
+      type: object
+      required: [movements, nextCursor]
+      properties:
+        movements:
+          type: array
+          items:
+            $ref: "#/components/schemas/Movement"
+        nextCursor:
+          type: [string, "null"]
+          description: Pass it as `cursor` for the next page; null on the last one.
+    CsrfToken:
+      type: object
+      required: [csrfToken]
+      properties:
+        csrfToken:
+          type: string
+    Status:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+    Report:
+      type: object
+      required: [from, to, asOf, previous, currencies]
+      properties:
+        from:
+          $ref: "#/components/schemas/Month"
+        to:
+          $ref: "#/components/schemas/Month"
+        asOf:
+          $ref: "#/components/schemas/Date"
+          description: The day the net worth counts up to (`to`'s last day, or the reader's today when that comes first).
+        previous:
+          type: object
+          required: [from, to]
+          description: The period of the same length right before.
+          properties:
+            from:
+              $ref: "#/components/schemas/Month"
+            to:
+              $ref: "#/components/schemas/Month"
+        currencies:
+          type: array
+          description: One per currency of the caller's accounts or flows, alphabetically.
+          items:
+            $ref: "#/components/schemas/CurrencyReport"
+    PeriodTotals:
+      type: object
+      required: [income, expense, net, savingsRateBps]
+      description: Amounts in minor units of the currency.
+      properties:
+        income:
+          type: integer
+          format: int64
+        expense:
+          type: integer
+          format: int64
+        net:
+          type: integer
+          format: int64
+          description: "`income - expense`."
+        savingsRateBps:
+          type: [integer, "null"]
+          format: int64
+          description: "`net / income` in basis points (1234 is 12.34%), negative when more went out; null without income."
+    CurrencyReport:
+      allOf:
+        - $ref: "#/components/schemas/PeriodTotals"
+        - type: object
+          required: [currency, investmentIncome, previous, months, expensesByCategory, incomeByCategory, byAccount, expensesByTag, incomeByTag]
+          properties:
+            currency:
+              type: string
+              enum: [BRL, USD, EUR]
+            investmentIncome:
+              type: integer
+              format: int64
+              description: The part of `income` the investments paid; in no account and no tag.
+            previous:
+              $ref: "#/components/schemas/PeriodTotals"
+            months:
+              type: array
+              description: Each month of the period, oldest first.
+              items:
+                $ref: "#/components/schemas/ReportMonth"
+            expensesByCategory:
+              type: array
+              description: The largest first; categories of the period before only come last, with `amount` 0.
+              items:
+                $ref: "#/components/schemas/CategoryComparison"
+            incomeByCategory:
+              type: array
+              description: The largest first; categories of the period before only come last, with `amount` 0.
+              items:
+                $ref: "#/components/schemas/CategoryComparison"
+            byAccount:
+              type: array
+              description: The accounts with transactions in the period (archived ones included), the one that moved the most first.
+              items:
+                $ref: "#/components/schemas/AccountTotal"
+            expensesByTag:
+              type: array
+              description: The largest first; a transaction counts under each of its tags.
+              items:
+                $ref: "#/components/schemas/TagTotal"
+            incomeByTag:
+              type: array
+              description: The largest first; a transaction counts under each of its tags.
+              items:
+                $ref: "#/components/schemas/TagTotal"
+    ReportMonth:
+      type: object
+      required: [month, income, expense, net, netWorth]
+      properties:
+        month:
+          $ref: "#/components/schemas/Month"
+        income:
+          type: integer
+          format: int64
+        expense:
+          type: integer
+          format: int64
+        net:
+          type: integer
+          format: int64
+        netWorth:
+          type: [integer, "null"]
+          format: int64
+          description: The balance at the end of the month (on `asOf` in its month); null after `asOf`.
+    CategoryComparison:
+      type: object
+      required: [categoryId, amount, count, previousAmount]
+      properties:
+        categoryId:
+          type: string
+        amount:
+          type: integer
+          format: int64
+        count:
+          type: integer
+          description: How many transactions in the period.
+        previousAmount:
+          type: integer
+          format: int64
+          description: What it added up to in the period before.
+    AccountTotal:
+      type: object
+      required: [accountId, income, expense, count]
+      properties:
+        accountId:
+          type: string
+        income:
+          type: integer
+          format: int64
+        expense:
+          type: integer
+          format: int64
+        count:
+          type: integer
+          description: How many transactions.
+    TagTotal:
+      type: object
+      required: [tag, amount, count]
+      properties:
+        tag:
+          type: string
+        amount:
+          type: integer
+          format: int64
+        count:
+          type: integer
+          description: How many transactions.
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+          format: uri
+          examples: ["urn:monthra:problem:not_found"]
+        title:
+          type: string
+          description: Translated summary.
+        status:
+          type: integer
+        detail:
+          type: string
+          description: Translated explanation.
+        instance:
+          type: string
+          description: Request path.
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          enum:
+            - bad_request
+            - not_found
+            - method_not_allowed
+            - payload_too_large
+            - internal_error
+            - service_unavailable
+            - rate_limited
+            - origin_not_allowed
+            - csrf_invalid
+            - ambiguous_credentials
+            - unsupported_media_type
+            - validation_failed
+            - unauthorized
+            - invalid_credentials
+            - email_not_verified
+            - token_invalid
+            - refresh_conflict
+            - captcha_required
+            - captcha_invalid
+            - password_incorrect
+            - mfa_code_invalid
+            - mfa_challenge_invalid
+            - mfa_already_enabled
+            - mfa_not_enabled
+            - mfa_setup_required
+            - limit_reached
+            - account_in_use
+            - category_in_use
+            - used_by_recurrence
+            - budget_exists
+            - exceeds_position
+        requestId:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, code]
+            properties:
+              field:
+                type: string
+              code:
+                type: string
