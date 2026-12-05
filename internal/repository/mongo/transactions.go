@@ -871,6 +871,51 @@ func (r *Transactions) TagFlows(ctx context.Context, userID string, from, to dom
 	return out, nil
 }
 
+// tagUseDoc is one group of TagUses.
+type tagUseDoc struct {
+	Tag   string `bson:"_id"`
+	Count int    `bson:"count"`
+}
+
+// TagUses returns the tags of userID's transactions and how many carry
+// each, most used first and then by tag, at most limit of them. It reads
+// the tagged transactions only, through the tags index.
+func (r *Transactions) TagUses(ctx context.Context, userID string, limit int) ([]domain.TagUse, error) {
+	uid, err := objectID(userID)
+	if err != nil {
+		return []domain.TagUse{}, nil //nolint:nilerr // an id that cannot exist owns nothing
+	}
+	pipeline := mongo.Pipeline{
+		// Tags are non-empty strings: this range holds every tag's index
+		// entry and none of an untagged transaction (indexed as undefined).
+		{{Key: "$match", Value: bson.D{
+			{Key: "user_id", Value: uid},
+			{Key: "tags", Value: bson.D{{Key: "$gte", Value: ""}}},
+		}}},
+		// Tags are unique on a transaction (NormalizeTag), so none counts twice.
+		{{Key: "$unwind", Value: "$tags"}},
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: "$tags"},
+			{Key: "count", Value: bson.D{{Key: "$sum", Value: 1}}},
+		}}},
+		{{Key: "$sort", Value: bson.D{{Key: "count", Value: -1}, {Key: "_id", Value: 1}}}},
+		{{Key: "$limit", Value: limit}},
+	}
+	cur, err := r.coll.Aggregate(ctx, pipeline)
+	if err != nil {
+		return nil, fmt.Errorf("count tags: %w", err)
+	}
+	var docs []tagUseDoc
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, fmt.Errorf("decode tags: %w", err)
+	}
+	out := make([]domain.TagUse, len(docs))
+	for i, d := range docs {
+		out[i] = domain.TagUse{Tag: d.Tag, Count: d.Count}
+	}
+	return out, nil
+}
+
 // legSumDoc is one group of LegSums.
 type legSumDoc struct {
 	ID struct {
