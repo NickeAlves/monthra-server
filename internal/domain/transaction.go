@@ -17,7 +17,16 @@ const (
 	MaxTransactionTags              = 10
 	MaxTagLength                    = 30
 	MaxSearchLength                 = 100
+	// MaxTagSuggestions caps the tags listed for a person to pick from.
+	MaxTagSuggestions = 200
 )
+
+// TagUse is one of a person's tags and how many of their transactions
+// carry it.
+type TagUse struct {
+	Tag   string
+	Count int
+}
 
 // TransactionKind tells whether money left an account, entered it, or moved
 // between two of the owner's accounts.

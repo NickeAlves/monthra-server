@@ -176,12 +176,23 @@ func TestTransactionsEndToEnd(t *testing.T) {
 	r = call(t, native, http.MethodGet, txs+"?limit=500", nil, asAna)
 	assert.Equal(t, map[string]string{"limit": "out_of_range"}, fieldErrors(r))
 
+	// The tags in use, each user's own.
+	r = call(t, native, http.MethodGet, txs+"/tags", nil, asAna)
+	require.Equal(t, http.StatusOK, r.status, r.body)
+	assert.Equal(t, "no-store", r.header.Get("Cache-Control"))
+	assert.Equal(t, []any{map[string]any{"tag": "breakfast", "count": float64(1)}}, r.body["tags"])
+	r = call(t, native, http.MethodGet, txs+"/tags", nil, asBob)
+	require.Equal(t, http.StatusOK, r.status, r.body)
+	assert.Equal(t, []any{}, r.body["tags"])
+
 	// Patch.
 	r = call(t, native, http.MethodPatch, txs+"/"+coffee, map[string]any{"amount": 5000, "tags": []string{}}, asAna)
 	require.Equal(t, http.StatusOK, r.status, r.body)
 	assert.Equal(t, float64(5000), r.body["amount"])
 	assert.Equal(t, []any{}, r.body["tags"])
 	assert.Equal(t, "Café da manhã", r.str("description"), "untouched")
+	r = call(t, native, http.MethodGet, txs+"/tags", nil, asAna)
+	assert.Equal(t, []any{}, r.body["tags"], "a tag no transaction carries is gone")
 	r = call(t, native, http.MethodPatch, txs+"/"+coffee, map[string]any{"kind": "income"}, asAna)
 	assert.Equal(t, http.StatusBadRequest, r.status, "the kind never changes")
 
