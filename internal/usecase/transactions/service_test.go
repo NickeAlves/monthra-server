@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,6 +166,35 @@ func (m *memStore) List(_ context.Context, userID string, f domain.TransactionFi
 		if t, ok := m.txs[m.order[i]]; ok && t.UserID == userID {
 			out = append(out, t)
 		}
+	}
+	return out, nil
+}
+
+func (m *memStore) TagUses(_ context.Context, userID string, limit int) ([]domain.TagUse, error) {
+	m.lastLimit = limit
+	if m.err != nil {
+		return nil, m.err
+	}
+	counts := map[string]int{}
+	for _, id := range m.order {
+		if t, ok := m.txs[id]; ok && t.UserID == userID {
+			for _, tag := range t.Tags {
+				counts[tag]++
+			}
+		}
+	}
+	out := []domain.TagUse{}
+	for tag, n := range counts {
+		out = append(out, domain.TagUse{Tag: tag, Count: n})
+	}
+	slices.SortFunc(out, func(a, b domain.TagUse) int {
+		if a.Count != b.Count {
+			return b.Count - a.Count
+		}
+		return strings.Compare(a.Tag, b.Tag)
+	})
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
@@ -527,6 +558,30 @@ func TestList(t *testing.T) {
 	f.store.err = errors.New("mongo down")
 	_, err = f.svc.List(ctx, "u1", Query{})
 	assert.ErrorContains(t, err, "list transactions: mongo down")
+}
+
+func TestTags(t *testing.T) {
+	f := newFixture()
+	ctx := context.Background()
+	for _, tags := range [][]string{{"trip", "beach"}, {"trip"}, nil} {
+		in := expense()
+		in.Tags = tags
+		_, err := f.svc.Create(ctx, "u1", in)
+		require.NoError(t, err)
+	}
+
+	uses, err := f.svc.Tags(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, []domain.TagUse{{Tag: "trip", Count: 2}, {Tag: "beach", Count: 1}}, uses)
+	assert.Equal(t, domain.MaxTagSuggestions, f.store.lastLimit)
+
+	uses, err = f.svc.Tags(ctx, "u2")
+	require.NoError(t, err)
+	assert.Empty(t, uses)
+
+	f.store.err = errors.New("mongo down")
+	_, err = f.svc.Tags(ctx, "u1")
+	assert.ErrorContains(t, err, "list tags: mongo down")
 }
 
 func TestDefaults(t *testing.T) {

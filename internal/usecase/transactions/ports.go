@@ -21,6 +21,9 @@ type Store interface {
 	// List returns up to limit transactions of userID matching f, newest
 	// date first and then newest id, after the cursor when there is one.
 	List(ctx context.Context, userID string, f domain.TransactionFilter, after *domain.TransactionCursor, limit int) ([]domain.Transaction, error)
+	// TagUses returns the tags of userID's transactions and how many carry
+	// each, most used first and then by tag, at most limit of them.
+	TagUses(ctx context.Context, userID string, limit int) ([]domain.TagUse, error)
 
 	// InsertInstallments stores the installments of one purchase under a new
 	// group id and returns them, in order.

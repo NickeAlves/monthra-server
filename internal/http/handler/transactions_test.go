@@ -29,6 +29,7 @@ type fakeTransactions struct {
 	patch      domain.TransactionPatch
 	scope      domain.EditScope
 	deleted    bool
+	tags       []domain.TagUse
 }
 
 func (f *fakeTransactions) List(_ context.Context, userID string, q transactions.Query) (transactions.Page, error) {
@@ -44,6 +45,11 @@ func (f *fakeTransactions) Create(_ context.Context, userID string, in domain.Tr
 func (f *fakeTransactions) Get(_ context.Context, userID, id string) (domain.Transaction, error) {
 	f.userID, f.id = userID, id
 	return f.tx, f.err
+}
+
+func (f *fakeTransactions) Tags(_ context.Context, userID string) ([]domain.TagUse, error) {
+	f.userID = userID
+	return f.tags, f.err
 }
 
 func (f *fakeTransactions) Update(_ context.Context, userID, id string, p domain.TransactionPatch, scope domain.EditScope) (domain.Transaction, error) {
@@ -267,6 +273,27 @@ func TestListTransactions(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, transactions.Query{}, svc.query, "empty parameters are ignored")
 	assert.JSONEq(t, `{"transactions":[],"nextCursor":null}`, w.Body.String())
+}
+
+func TestTransactionTags(t *testing.T) {
+	svc := &fakeTransactions{tags: []domain.TagUse{{Tag: "trip", Count: 3}, {Tag: "home", Count: 1}}}
+	w := serveTransactions(svc, request(http.MethodGet, "/transactions/tags", ""))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	assert.Equal(t, "u1", svc.userID, "the owner comes from the token")
+	assert.Empty(t, svc.id, "not read as a transaction id")
+	assert.Equal(t, map[string]any{"tags": []any{
+		map[string]any{"tag": "trip", "count": float64(3)},
+		map[string]any{"tag": "home", "count": float64(1)},
+	}}, jsonOf(t, w))
+
+	w = serveTransactions(&fakeTransactions{}, request(http.MethodGet, "/transactions/tags", ""))
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, map[string]any{"tags": []any{}}, jsonOf(t, w), "none is [], never null")
+
+	w = serveTransactions(&fakeTransactions{err: errors.New("mongo down")}, request(http.MethodGet, "/transactions/tags", ""))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
 func TestListTransactionsRejectsBadQueries(t *testing.T) {
