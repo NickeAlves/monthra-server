@@ -169,6 +169,26 @@ func NewTransactions(list []domain.Transaction, next *domain.TransactionCursor) 
 	return out
 }
 
+// TagUse is one of the caller's tags and how many transactions carry it.
+type TagUse struct {
+	Tag   string `json:"tag"`
+	Count int    `json:"count"`
+}
+
+// TagUsesResponse is the body of GET /transactions/tags.
+type TagUsesResponse struct {
+	Tags []TagUse `json:"tags"`
+}
+
+// NewTagUses maps the tags in use; none is [], never null.
+func NewTagUses(uses []domain.TagUse) TagUsesResponse {
+	out := TagUsesResponse{Tags: make([]TagUse, len(uses))}
+	for i, u := range uses {
+		out.Tags[i] = TagUse{Tag: u.Tag, Count: u.Count}
+	}
+	return out
+}
+
 // TransactionQuery is a parsed GET /transactions query.
 type TransactionQuery struct {
 	Filter domain.TransactionFilter

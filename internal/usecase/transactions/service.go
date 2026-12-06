@@ -172,6 +172,17 @@ func (s *Service) Get(ctx context.Context, userID, id string) (domain.Transactio
 	return t, nil
 }
 
+// Tags returns the caller's tags with how many transactions carry each,
+// most used first (then by tag), at most domain.MaxTagSuggestions: what a
+// client suggests while one is typed.
+func (s *Service) Tags(ctx context.Context, userID string) ([]domain.TagUse, error) {
+	uses, err := s.store.TagUses(ctx, userID, domain.MaxTagSuggestions)
+	if err != nil {
+		return nil, fmt.Errorf("list tags: %w", err)
+	}
+	return uses, nil
+}
+
 // Update applies a patch to one of the caller's transactions and returns
 // it. On an installment, scope reaches the next installments of its
 // purchase (ScopeFuture) or all of them (ScopeAll); on an occurrence, the

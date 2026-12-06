@@ -18,6 +18,7 @@ type TransactionsService interface {
 	List(ctx context.Context, userID string, q transactions.Query) (transactions.Page, error)
 	Create(ctx context.Context, userID string, in domain.TransactionInput) (domain.Transaction, error)
 	Get(ctx context.Context, userID, id string) (domain.Transaction, error)
+	Tags(ctx context.Context, userID string) ([]domain.TagUse, error)
 	Update(ctx context.Context, userID, id string, p domain.TransactionPatch, scope domain.EditScope) (domain.Transaction, error)
 	Delete(ctx context.Context, userID, id string, scope domain.EditScope) error
 }
@@ -34,6 +35,8 @@ type Transactions struct {
 func (h *Transactions) Mount(r chi.Router) {
 	r.Get("/transactions", h.List)
 	r.Post("/transactions", h.Create)
+	// Before /transactions/{id}, which would otherwise take "tags" as an id.
+	r.Get("/transactions/tags", h.Tags)
 	r.Get("/transactions/{id}", h.Get)
 	r.Patch("/transactions/{id}", h.Update)
 	r.Delete("/transactions/{id}", h.Delete)
@@ -75,6 +78,20 @@ func (h *Transactions) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeCreatedJSON(w, "/api/v1/transactions/"+t.ID, dto.NewTransaction(t))
+}
+
+// Tags handles GET /transactions/tags: the caller's tags, most used first.
+func (h *Transactions) Tags(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	uses, err := h.Service.Tags(r.Context(), p.UserID)
+	if err != nil {
+		writeError(w, r, h.Logger, err)
+		return
+	}
+	writePrivateJSON(w, dto.NewTagUses(uses))
 }
 
 // Get handles GET /transactions/{id}.

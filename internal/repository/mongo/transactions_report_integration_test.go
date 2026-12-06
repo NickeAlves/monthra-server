@@ -93,4 +93,15 @@ func TestReportQueriesReadOnlyTheirEntries(t *testing.T) {
 	})
 	assert.LessOrEqual(t, op.KeysExamined, 11, "the month's ten entries: %s", op.PlanSummary)
 	assert.Contains(t, op.PlanSummary, "IXSCAN")
+
+	op = profile(t, db, func() {
+		uses, err := store.TagUses(ctx, l.owner, domain.MaxTagSuggestions)
+		require.NoError(t, err)
+		assert.Equal(t, []domain.TagUse{{Tag: "home", Count: 17}}, uses)
+	})
+	// The owner's 17 tagged entries; neither the untagged transfers nor the
+	// other user's.
+	assert.LessOrEqual(t, op.KeysExamined, 18, "the tagged entries only: %s", op.PlanSummary)
+	assert.LessOrEqual(t, op.DocsExamined, 17, "the tagged entries only: %s", op.PlanSummary)
+	assert.Contains(t, op.PlanSummary, "tags")
 }
