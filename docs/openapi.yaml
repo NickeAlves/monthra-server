@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Monthra API
-  version: 0.17.0
+  version: 0.18.0
   description: |
     Personal finance API: expenses, income, investments and Open Finance connections.
 
@@ -210,8 +210,9 @@ info:
       due meanwhile. Each occurrence carries `recurrence: {id, occurrenceDate}`, the day the
       rule gave it, and is created only once.
     - `nextDate` is the next occurrence not created yet (null once the recurrence ended),
-      `lastDate` the last one created. `GET /recurrences/upcoming?to=` projects the next
-      ones, stored nowhere.
+      `lastDate` the last one created. `GET /recurrences/upcoming?from=&to=` projects the
+      next ones, stored nowhere (`from` gives one window, a month say, without the days
+      before it).
     - `PATCH /recurrences/{id}` changes what the next occurrences will be, never the
       transactions already created. A new `startDate` must come after `lastDate`
       (`out_of_range`): the rent moving to the 10th from December is
@@ -1864,19 +1865,30 @@ paths:
       tags: [recurrences]
       summary: Project the next occurrences
       description: |
-        The occurrences of the caller's active recurrences not created yet, up to `to`,
-        earliest first (at most 1000). Stored nowhere: what a later read will create.
+        The occurrences of the caller's active recurrences not created yet, from `from`
+        through `to`, earliest first (at most 1000). Stored nowhere: what a later read will
+        create.
       operationId: upcomingRecurrences
       security:
         - bearerAuth: []
         - cookieAuth: []
       parameters:
+        - name: from
+          in: query
+          required: false
+          description: |
+            The first day projected: the day after `asOf` by default (a day before it changes
+            nothing, since what falls due by `asOf` is created first), at most 366 days after
+            `asOf` (`out_of_range`).
+          schema:
+            $ref: "#/components/schemas/Date"
         - name: to
           in: query
           required: false
           description: |
-            The last day projected: 30 days after `asOf` by default, at most 366 after it
-            (`out_of_range`), not before it (`invalid`).
+            The last day projected: 30 days after the later of `asOf` and `from` by default
+            (never past the limit), at most 366 days after `asOf` (`out_of_range`), not before
+            either (`invalid`).
           schema:
             $ref: "#/components/schemas/Date"
         - $ref: "#/components/parameters/AsOf"
