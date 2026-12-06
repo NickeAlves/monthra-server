@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Monthra API
-  version: 0.16.0
+  version: 0.17.0
   description: |
     Personal finance API: expenses, income, investments and Open Finance connections.
 
@@ -162,6 +162,9 @@ info:
       `accountId`: the transactions of one invoice of that card), `installmentGroupId`
       (the installments of one purchase) and `recurrenceId` (the occurrences of one
       recurrence).
+    - `GET /transactions/tags` lists the caller's tags with how many transactions carry
+      each, most used first (then alphabetical), up to 200: what a client suggests while a
+      tag is typed. A tag no transaction carries any more is gone.
     - Every route acts on the caller's transactions only: another user's transaction, or an
       id of another user's account or category in the body, reads like one that does not
       exist (`404`, or `invalid` on the field).
@@ -1649,6 +1652,30 @@ paths:
           $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           $ref: "#/components/responses/ValidationFailed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/transactions/tags:
+    get:
+      tags: [transactions]
+      summary: List the tags in use
+      description: |
+        The caller's tags, each with how many of their transactions carry it, most used
+        first and then alphabetical, at most 200. Transfers count too.
+      operationId: listTransactionTags
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "The tags (`Cache-Control: no-store`); none is an empty list."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TagUseList"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "429":
@@ -3891,6 +3918,26 @@ components:
           maxItems: 1000
           items:
             $ref: "#/components/schemas/UpcomingOccurrence"
+    TagUseList:
+      type: object
+      required: [tags]
+      properties:
+        tags:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            required: [tag, count]
+            properties:
+              tag:
+                type: string
+                minLength: 1
+                maxLength: 30
+                description: Lower case, as stored.
+              count:
+                type: integer
+                minimum: 1
+                description: How many of the caller's transactions carry it.
     TransactionPage:
       type: object
       required: [transactions, nextCursor]
