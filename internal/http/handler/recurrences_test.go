@@ -16,15 +16,15 @@ import (
 )
 
 type fakeRecurrences struct {
-	rec        domain.Recurrence
-	list       []domain.Recurrence
-	upcoming   []domain.Transaction
-	err        error
-	userID, id string
-	asOf, to   domain.Date
-	input      domain.RecurrenceInput
-	patch      domain.RecurrencePatch
-	deleted    bool
+	rec            domain.Recurrence
+	list           []domain.Recurrence
+	upcoming       []domain.Transaction
+	err            error
+	userID, id     string
+	asOf, from, to domain.Date
+	input          domain.RecurrenceInput
+	patch          domain.RecurrencePatch
+	deleted        bool
 }
 
 func (f *fakeRecurrences) List(_ context.Context, userID string, asOf domain.Date) ([]domain.Recurrence, error) {
@@ -52,8 +52,8 @@ func (f *fakeRecurrences) Delete(_ context.Context, userID, id string) error {
 	return f.err
 }
 
-func (f *fakeRecurrences) Upcoming(_ context.Context, userID string, to, asOf domain.Date) ([]domain.Transaction, error) {
-	f.userID, f.to, f.asOf = userID, to, asOf
+func (f *fakeRecurrences) Upcoming(_ context.Context, userID string, from, to, asOf domain.Date) ([]domain.Transaction, error) {
+	f.userID, f.from, f.to, f.asOf = userID, from, to, asOf
 	return f.upcoming, f.err
 }
 
@@ -204,8 +204,9 @@ func TestUpcomingRecurrences(t *testing.T) {
 		Date: day(t, "2026-11-24"), InvoiceMonth: dec, Description: "Streaming",
 		Recurrence: &domain.RecurrenceLink{ID: "r2", Date: day(t, "2026-11-24")},
 	}}}
-	w := serveRecurrences(svc, request(http.MethodGet, "/recurrences/upcoming?to=2026-12-31&asOf=2026-11-09", ""))
+	w := serveRecurrences(svc, request(http.MethodGet, "/recurrences/upcoming?from=2026-12-01&to=2026-12-31&asOf=2026-11-09", ""))
 	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "2026-12-01", svc.from.String())
 	assert.Equal(t, "2026-12-31", svc.to.String())
 	assert.Equal(t, "2026-11-09", svc.asOf.String())
 	assert.Equal(t, []any{map[string]any{
@@ -219,11 +220,20 @@ func TestUpcomingRecurrences(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, []any{}, jsonOf(t, w)["occurrences"])
 	assert.True(t, svc.to.IsZero(), "the use case picks the default")
+	assert.True(t, svc.from.IsZero())
 
 	svc = &fakeRecurrences{}
-	w = serveRecurrences(svc, request(http.MethodGet, "/recurrences/upcoming?to=soon&asOf=today", ""))
+	w = serveRecurrences(svc, request(http.MethodGet, "/recurrences/upcoming?from=later&to=soon&asOf=today", ""))
 	require.Equal(t, http.StatusUnprocessableEntity, w.Code)
-	assert.Len(t, problemOf(t, w).Errors, 2)
+	assert.Len(t, problemOf(t, w).Errors, 3)
+	assert.Empty(t, svc.userID)
+
+	w = serveRecurrences(svc, request(http.MethodGet, "/recurrences/upcoming?from=2026-12-02&to=2026-12-01", ""))
+	require.Equal(t, http.StatusUnprocessableEntity, w.Code)
+	reversed := problemOf(t, w)
+	require.Len(t, reversed.Errors, 1)
+	assert.Equal(t, "to", reversed.Errors[0].Field)
+	assert.Equal(t, "invalid", reversed.Errors[0].Code)
 	assert.Empty(t, svc.userID)
 }
 
