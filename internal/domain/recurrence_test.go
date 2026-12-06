@@ -444,3 +444,29 @@ func TestRecurrenceBetween(t *testing.T) {
 	ended.Next = Date{}
 	assert.Empty(t, ended.Between(day(t, "2026-12-01"), day(t, "2026-12-31"), txNow))
 }
+
+func TestRecurrenceStartingOn(t *testing.T) {
+	r := rent(t, "2026-11-05")
+	same, ok := r.StartingOn(day(t, "2026-11-01"))
+	require.True(t, ok)
+	assert.Equal(t, "2026-12-05", same.Next.String(), "an earlier day moves nothing")
+	later, ok := r.StartingOn(day(t, "2027-03-06"))
+	require.True(t, ok)
+	assert.Equal(t, "2027-04-05", later.Next.String())
+	assert.Equal(t, "2026-12-05", r.Next.String(), "r itself is left as it was")
+
+	monthEnd := r
+	monthEnd.Rule, monthEnd.Next = rule(t, FrequencyMonthly, 1, "2026-01-31", ""), day(t, "2026-11-30")
+	feb, ok := monthEnd.StartingOn(day(t, "2027-02-01"))
+	require.True(t, ok)
+	assert.Equal(t, "2027-02-28", feb.Next.String(), "clamped to the short month")
+
+	ending := r
+	ending.Rule.End = day(t, "2027-01-05")
+	_, ok = ending.StartingOn(day(t, "2027-01-06"))
+	assert.False(t, ok, "past its end")
+	ended := r
+	ended.Next = Date{}
+	_, ok = ended.StartingOn(day(t, "2026-11-01"))
+	assert.False(t, ok, "ended")
+}

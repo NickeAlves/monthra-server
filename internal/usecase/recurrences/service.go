@@ -321,18 +321,31 @@ func (s *Service) Delete(ctx context.Context, userID, id string) error {
 }
 
 // Upcoming returns the occurrences of the caller's recurrences not created
-// yet (after asOf, once the due ones are) up to day to, the earliest first,
-// at most MaxUpcoming: a projection, stored nowhere. A zero to is
-// DefaultUpcomingDays after asOf; one before asOf, or more than
-// MaxUpcomingDays after it, is a *domain.ValidationError.
-func (s *Service) Upcoming(ctx context.Context, userID string, to, asOf domain.Date) ([]domain.Transaction, error) {
+// yet (after asOf, once the due ones are) from day from through day to,
+// the earliest first, at most MaxUpcoming: a projection, stored nowhere. A
+// zero from (or one before asOf) starts after asOf; a zero to is
+// DefaultUpcomingDays after the later of the two, never past
+// MaxUpcomingDays after asOf. A to before either, or either more than
+// MaxUpcomingDays after asOf, is a *domain.ValidationError.
+func (s *Service) Upcoming(ctx context.Context, userID string, from, to, asOf domain.Date) ([]domain.Transaction, error) {
 	day := s.horizon(asOf)
+	limit := day.AddDays(MaxUpcomingDays)
+	if limit.Before(from) {
+		return nil, &domain.ValidationError{Fields: []domain.FieldError{{Field: "from", Code: domain.CodeOutOfRange}}}
+	}
+	start := day
+	if day.Before(from) {
+		start = from
+	}
 	switch {
 	case to.IsZero():
-		to = day.AddDays(DefaultUpcomingDays)
-	case to.Before(day):
+		to = start.AddDays(DefaultUpcomingDays)
+		if limit.Before(to) {
+			to = limit
+		}
+	case to.Before(start):
 		return nil, &domain.ValidationError{Fields: []domain.FieldError{{Field: "to", Code: domain.CodeInvalid}}}
-	case day.AddDays(MaxUpcomingDays).Before(to):
+	case limit.Before(to):
 		return nil, &domain.ValidationError{Fields: []domain.FieldError{{Field: "to", Code: domain.CodeOutOfRange}}}
 	}
 	list, err := s.List(ctx, userID, asOf)
@@ -342,7 +355,8 @@ func (s *Service) Upcoming(ctx context.Context, userID string, to, asOf domain.D
 	var out []domain.Transaction
 	var accounts accountSet
 	for _, r := range list {
-		if !r.Active() || to.Before(r.Next) {
+		p, ok := r.StartingOn(start)
+		if !ok || to.Before(p.Next) {
 			continue
 		}
 		if accounts == nil {
@@ -350,7 +364,7 @@ func (s *Service) Upcoming(ctx context.Context, userID string, to, asOf domain.D
 				return nil, err
 			}
 		}
-		ts, _ := r.Occurrences(accounts.of(r), to, MaxUpcoming, s.clock())
+		ts, _ := p.Occurrences(accounts.of(r), to, MaxUpcoming, s.clock())
 		out = append(out, ts...)
 	}
 	slices.SortStableFunc(out, func(a, b domain.Transaction) int {
