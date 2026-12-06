@@ -416,20 +416,35 @@ func (r Recurrence) Occurrences(refs TransactionRefs, through Date, max int, now
 // never one already created. It is a projection, with no invoice; an ended
 // recurrence has none.
 func (r Recurrence) Between(from, to Date, now time.Time) []Transaction {
-	if !r.Active() || to.Before(from) {
+	if to.Before(from) {
 		return nil
 	}
-	p := r
-	if p.Next.Before(from) {
-		next, ok := r.Rule.NextOn(from)
-		if !ok {
-			return nil
-		}
-		p.Next = next
+	p, ok := r.StartingOn(from)
+	if !ok {
+		return nil
 	}
 	// At most one a day.
 	ts, _ := p.Occurrences(TransactionRefs{}, to, to.daysSince(from)+1, now)
 	return ts
+}
+
+// StartingOn returns r as seen from day on: its next occurrence moved to
+// the rule's first one on or after day when day is later (nothing moves
+// otherwise, so what is created stays out), and false when r has none left
+// from there (ended, or past its end). It changes no stored field: it is
+// for projections.
+func (r Recurrence) StartingOn(day Date) (Recurrence, bool) {
+	if !r.Active() {
+		return r, false
+	}
+	if r.Next.Before(day) {
+		next, ok := r.Rule.NextOn(day)
+		if !ok {
+			return r, false
+		}
+		r.Next = next
+	}
+	return r, true
 }
 
 // invoiceOn is the invoice of a leg on account id on day: the one pick
