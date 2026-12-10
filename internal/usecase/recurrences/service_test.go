@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -535,7 +536,7 @@ func TestUpcoming(t *testing.T) {
 	_, err = f.svc.Update(ctx, "u1", ended.ID, domain.RecurrencePatch{EndDate: ptr("2026-11-05")}, domain.Date{})
 	require.NoError(t, err)
 
-	list, err := f.svc.Upcoming(ctx, "u1", domain.Date{}, domain.Date{})
+	list, err := f.svc.Upcoming(ctx, "u1", domain.Date{}, domain.Date{}, domain.Date{})
 	require.NoError(t, err)
 	var got []string
 	for _, o := range list {
@@ -550,16 +551,16 @@ func TestUpcoming(t *testing.T) {
 		"2026-12-07 " + weekly.ID + " ",
 	}, got, "after today, through 30 days, the ended one left out")
 
-	list, err = f.svc.Upcoming(ctx, "u1", day(t, "2027-11-09"), domain.Date{})
+	list, err = f.svc.Upcoming(ctx, "u1", domain.Date{}, day(t, "2027-11-09"), domain.Date{})
 	require.NoError(t, err)
 	assert.Len(t, list, 12+53, "a year ahead")
 
-	_, err = f.svc.Upcoming(ctx, "u1", day(t, "2026-11-07"), domain.Date{})
+	_, err = f.svc.Upcoming(ctx, "u1", domain.Date{}, day(t, "2026-11-07"), domain.Date{})
 	assert.Equal(t, map[string]string{"to": domain.CodeInvalid}, fields(t, err))
-	_, err = f.svc.Upcoming(ctx, "u1", day(t, "2027-11-10"), domain.Date{})
+	_, err = f.svc.Upcoming(ctx, "u1", domain.Date{}, day(t, "2027-11-10"), domain.Date{})
 	assert.Equal(t, map[string]string{"to": domain.CodeOutOfRange}, fields(t, err))
 
-	empty, err := f.svc.Upcoming(ctx, "u2", domain.Date{}, domain.Date{})
+	empty, err := f.svc.Upcoming(ctx, "u2", domain.Date{}, domain.Date{}, domain.Date{})
 	require.NoError(t, err)
 	assert.Equal(t, []domain.Transaction{}, empty, "never null")
 
@@ -569,9 +570,74 @@ func TestUpcoming(t *testing.T) {
 		_, err = f.svc.Create(ctx, "u1", daily, domain.Date{})
 		require.NoError(t, err)
 	}
-	list, err = f.svc.Upcoming(ctx, "u1", day(t, "2027-11-09"), domain.Date{})
+	list, err = f.svc.Upcoming(ctx, "u1", domain.Date{}, day(t, "2027-11-09"), domain.Date{})
 	require.NoError(t, err)
 	assert.Len(t, list, MaxUpcoming)
+}
+
+func TestUpcomingFrom(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture()
+	card, err := f.svc.Create(ctx, "u1", domain.RecurrenceInput{
+		Kind: "expense", AccountID: "card", CategoryID: "rent", Amount: 3990, Frequency: "monthly", StartDate: "2026-10-24",
+	}, domain.Date{})
+	require.NoError(t, err)
+	weekly, err := f.svc.Create(ctx, "u1", domain.RecurrenceInput{
+		Kind: "transfer", AccountID: "bank", ToAccountID: "savings", Amount: 50000, Frequency: "weekly", StartDate: "2026-11-02",
+	}, domain.Date{})
+	require.NoError(t, err)
+	monthEnd, err := f.svc.Create(ctx, "u1", rent("2026-01-31"), domain.Date{})
+	require.NoError(t, err)
+	ending := rent("2026-08-15")
+	ending.EndDate = "2026-12-15"
+	ended, err := f.svc.Create(ctx, "u1", ending, domain.Date{})
+	require.NoError(t, err)
+
+	upcoming := func(from, to string) []string {
+		t.Helper()
+		var fromDay, toDay domain.Date
+		if from != "" {
+			fromDay = day(t, from)
+		}
+		if to != "" {
+			toDay = day(t, to)
+		}
+		list, err := f.svc.Upcoming(ctx, "u1", fromDay, toDay, domain.Date{})
+		require.NoError(t, err)
+		got := []string{}
+		for _, o := range list {
+			got = append(got, o.Date.String()+" "+o.Recurrence.ID+" "+o.InvoiceMonth.String())
+		}
+		return got
+	}
+
+	none := upcoming("", "2026-12-08")
+	assert.Equal(t, none, upcoming("2026-11-01", "2026-12-08"), "a day before today changes nothing")
+
+	assert.Equal(t, []string{
+		"2026-12-07 " + weekly.ID + " ",
+		"2026-12-14 " + weekly.ID + " ",
+		"2026-12-15 " + ended.ID + " ",
+		"2026-12-21 " + weekly.ID + " ",
+		"2026-12-24 " + card.ID + " 2027-01",
+		"2026-12-28 " + weekly.ID + " ",
+		"2026-12-31 " + monthEnd.ID + " ",
+	}, upcoming("2026-12-07", "2026-12-31"), "from that day only, invoices picked, the last one on its end day")
+
+	feb := upcoming("2027-02-01", "2027-02-28")
+	assert.Contains(t, feb, "2027-02-28 "+monthEnd.ID+" ", "the 31st clamped to February")
+	assert.Len(t, feb, 4+1+1)
+
+	assert.Empty(t, upcoming("2026-12-29", "2026-12-30"))
+	assert.NotContains(t, strings.Join(upcoming("2026-12-16", "2027-03-31"), "\n"), ended.ID, "nothing past its end")
+
+	assert.Len(t, upcoming("2027-01-01", ""), 4+1+1, "to defaults to 30 days after from: January 1 to 31")
+	assert.Equal(t, []string{"2027-11-08 " + weekly.ID + " "}, upcoming("2027-11-02", ""), "the default stops 366 days after today")
+
+	_, err = f.svc.Upcoming(ctx, "u1", day(t, "2027-11-10"), domain.Date{}, domain.Date{})
+	assert.Equal(t, map[string]string{"from": domain.CodeOutOfRange}, fields(t, err))
+	_, err = f.svc.Upcoming(ctx, "u1", day(t, "2027-01-10"), day(t, "2027-01-09"), domain.Date{})
+	assert.Equal(t, map[string]string{"to": domain.CodeInvalid}, fields(t, err))
 }
 
 func TestSeries(t *testing.T) {
