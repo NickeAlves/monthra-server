@@ -19,7 +19,7 @@ type RecurrencesService interface {
 	Get(ctx context.Context, userID, id string, asOf domain.Date) (domain.Recurrence, error)
 	Update(ctx context.Context, userID, id string, p domain.RecurrencePatch, asOf domain.Date) (domain.Recurrence, error)
 	Delete(ctx context.Context, userID, id string) error
-	Upcoming(ctx context.Context, userID string, to, asOf domain.Date) ([]domain.Transaction, error)
+	Upcoming(ctx context.Context, userID string, from, to, asOf domain.Date) ([]domain.Transaction, error)
 }
 
 // Recurrences serves /api/v1/recurrences, always for the caller of the
@@ -146,19 +146,19 @@ func (h *Recurrences) Delete(w http.ResponseWriter, r *http.Request) {
 	noContent(w, http.StatusNoContent)
 }
 
-// Upcoming handles GET /recurrences/upcoming?to&asOf: the occurrences not
-// created yet, up to day to.
+// Upcoming handles GET /recurrences/upcoming?from&to&asOf: the occurrences
+// not created yet, from day from through day to.
 func (h *Recurrences) Upcoming(w http.ResponseWriter, r *http.Request) {
 	p, ok := principal(w, r)
 	if !ok {
 		return
 	}
-	to, asOf, err := dto.ParseUpcomingQuery(r.URL.Query())
+	from, to, asOf, err := dto.ParseUpcomingQuery(r.URL.Query())
 	if err != nil {
 		writeError(w, r, h.Logger, err)
 		return
 	}
-	list, err := h.Service.Upcoming(r.Context(), p.UserID, to, asOf)
+	list, err := h.Service.Upcoming(r.Context(), p.UserID, from, to, asOf)
 	if err != nil {
 		writeError(w, r, h.Logger, err)
 		return

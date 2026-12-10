@@ -175,21 +175,28 @@ func NewUpcoming(list []domain.Transaction) UpcomingResponse {
 	return out
 }
 
-// ParseUpcomingQuery reads GET /recurrences/upcoming?to&asOf, or returns a
-// *domain.ValidationError naming each invalid parameter; absent ones are
-// zero.
-func ParseUpcomingQuery(q url.Values) (to, asOf domain.Date, err error) {
+// ParseUpcomingQuery reads GET /recurrences/upcoming?from&to&asOf, or
+// returns a *domain.ValidationError naming each invalid parameter (a to
+// before from is to: invalid); absent ones are zero.
+func ParseUpcomingQuery(q url.Values) (from, to, asOf domain.Date, err error) {
 	var v domain.Validation
+	if raw := q.Get("from"); raw != "" {
+		from, err = domain.ParseDate(raw)
+		v.Check("from", err)
+	}
 	if raw := q.Get("to"); raw != "" {
 		to, err = domain.ParseDate(raw)
 		v.Check("to", err)
+	}
+	if !from.IsZero() && !to.IsZero() && to.Before(from) {
+		v.Add("to", domain.CodeInvalid)
 	}
 	if raw := q.Get("asOf"); raw != "" {
 		asOf, err = domain.ParseDate(raw)
 		v.Check("asOf", err)
 	}
 	if err := v.Err(); err != nil {
-		return domain.Date{}, domain.Date{}, err
+		return domain.Date{}, domain.Date{}, domain.Date{}, err
 	}
-	return to, asOf, nil
+	return from, to, asOf, nil
 }
