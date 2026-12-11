@@ -70,6 +70,7 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, 10*time.Second, cfg.Auth.RefreshReuseGrace)
 	assert.Equal(t, 4, cfg.Auth.PasswordHashConcurrency)
 	assert.True(t, cfg.Auth.HIBPEnabled)
+	assert.True(t, cfg.Auth.EmailVerification)
 	assert.Equal(t, PublicURL("http://localhost:3000"), cfg.Auth.AppPublicURL)
 	assert.Equal(t, "monthra-server:local", cfg.Issuer())
 	assert.Equal(t, "Monthra (local)", cfg.MFAIssuer())
@@ -91,6 +92,7 @@ func TestLoadParsesAuthSettings(t *testing.T) {
 	t.Setenv("SMTP_TLS", "TLS")
 	t.Setenv("TURNSTILE_SECRET", rand.Text())
 	t.Setenv("TURNSTILE_HOSTNAMES", " App.Monthra.example , localhost")
+	t.Setenv("AUTH_EMAIL_VERIFICATION", "false")
 
 	cfg, err := Load()
 	require.NoError(t, err)
@@ -105,6 +107,7 @@ func TestLoadParsesAuthSettings(t *testing.T) {
 	assert.Equal(t, SMTPTLSImplicit, cfg.SMTP.TLS)
 	assert.True(t, cfg.Captcha.Enabled())
 	assert.Equal(t, []string{"app.monthra.example", "localhost"}, cfg.Captcha.HostnameList())
+	assert.False(t, cfg.Auth.EmailVerification)
 }
 
 func TestLoadRejectsBadAuthSettings(t *testing.T) {

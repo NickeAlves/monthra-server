@@ -18,6 +18,13 @@ type LoginRequest struct {
 	CaptchaToken string `json:"captchaToken" validate:"max=2048"`
 }
 
+// RegisterResponse is the answer of POST /auth/register. With
+// EmailVerificationRequired false (AUTH_EMAIL_VERIFICATION=false) the account
+// is already verified, so the client can log in at once.
+type RegisterResponse struct {
+	EmailVerificationRequired bool `json:"emailVerificationRequired"`
+}
+
 // VerifyEmailRequest is the body of POST /auth/verify-email.
 type VerifyEmailRequest struct {
 	Token string `json:"token" validate:"required,max=128"`

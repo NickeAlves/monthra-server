@@ -45,7 +45,11 @@ type fakeAuth struct {
 	email     string
 	principal auth.Principal
 	client    authuc.Client
+	// skipVerification answers EmailVerificationRequired false.
+	skipVerification bool
 }
+
+func (f *fakeAuth) EmailVerificationRequired() bool { return !f.skipVerification }
 
 func (f *fakeAuth) Register(_ context.Context, in authuc.RegisterInput, c authuc.Client) error {
 	f.register, f.client = in, c
@@ -158,11 +162,19 @@ func TestRegisterAnswers202(t *testing.T) {
 	svc := &fakeAuth{}
 	w := serve(newAuthHandler(svc).Register, post("/api/v1/auth/register", `{"name":"Ana","email":"ana@example.com","password":"pw","captchaToken":"c"}`))
 	assert.Equal(t, http.StatusAccepted, w.Code)
-	assert.Empty(t, w.Body.String())
+	assert.JSONEq(t, `{"emailVerificationRequired":true}`, w.Body.String())
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
 	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 	assert.Equal(t, authuc.RegisterInput{Name: "Ana", Email: "ana@example.com", Password: "pw", CaptchaToken: "c"}, svc.register)
 	assert.Equal(t, "test-agent", svc.client.UserAgent)
 	assert.Equal(t, i18n.EnUS, svc.client.Locale)
+}
+
+func TestRegisterSaysWhenVerificationIsOff(t *testing.T) {
+	svc := &fakeAuth{skipVerification: true}
+	w := serve(newAuthHandler(svc).Register, post("/api/v1/auth/register", `{"name":"Ana","email":"ana@example.com","password":"pw"}`))
+	assert.Equal(t, http.StatusAccepted, w.Code)
+	assert.JSONEq(t, `{"emailVerificationRequired":false}`, w.Body.String())
 }
 
 func TestRegisterValidationErrors(t *testing.T) {

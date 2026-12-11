@@ -132,6 +132,11 @@ type Auth struct {
 	// RefreshReuseGrace is how long a just-rotated refresh token answers 409
 	// (another tab refreshed first) instead of revoking the session as reuse.
 	RefreshReuseGrace time.Duration `env:"REFRESH_REUSE_GRACE" envDefault:"10s"`
+	// EmailVerification requires a confirmed address before login (§6.1).
+	// Turning it off (a deployment with no email provider yet) creates
+	// accounts verified, sends no verification email and lets unverified
+	// accounts log in; the server warns at boot.
+	EmailVerification bool `env:"AUTH_EMAIL_VERIFICATION" envDefault:"true"`
 	// EmailTokenTTL is the lifetime of email verification links.
 	EmailTokenTTL time.Duration `env:"EMAIL_TOKEN_TTL" envDefault:"30m"`
 	// ResetTokenTTL is the lifetime of password reset links.
