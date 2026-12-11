@@ -20,6 +20,7 @@ import (
 // AuthService is what the auth handlers need from the use case.
 type AuthService interface {
 	Register(ctx context.Context, in authuc.RegisterInput, c authuc.Client) error
+	EmailVerificationRequired() bool
 	VerifyEmail(ctx context.Context, token string, c authuc.Client) error
 	ResendVerification(ctx context.Context, email string, c authuc.Client) error
 	ForgotPassword(ctx context.Context, email string, c authuc.Client) error
@@ -48,7 +49,8 @@ type Auth struct {
 	Now func() time.Time
 }
 
-// Register handles POST /auth/register: always 202 for valid input.
+// Register handles POST /auth/register: always 202 for valid input, with the
+// same body whether or not the address was taken.
 func (h *Auth) Register(w http.ResponseWriter, r *http.Request) {
 	var req dto.RegisterRequest
 	if !h.decode(w, r, &req) {
@@ -59,7 +61,8 @@ func (h *Auth) Register(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
-	noContent(w, http.StatusAccepted)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusAccepted, dto.RegisterResponse{EmailVerificationRequired: h.Service.EmailVerificationRequired()})
 }
 
 // VerifyEmail handles POST /auth/verify-email.
