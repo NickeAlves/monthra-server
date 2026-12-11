@@ -90,6 +90,7 @@ Everything comes from environment variables (see [.env.example](.env.example)); 
 | `JWT_ACTIVE_KID` | (required) | The kid that signs new tokens; the others only verify |
 | `ACCESS_TOKEN_TTL` / `REFRESH_TOKEN_TTL` | `15m` / `720h` | Access: 1 to 15 minutes. Refresh: 1 hour to 90 days |
 | `REFRESH_REUSE_GRACE` | `10s` | A rotated refresh token reused this soon answers 409 instead of revoking the session (0 to 1 minute) |
+| `AUTH_EMAIL_VERIFICATION` | `true` | Require a confirmed email before login; `false` (no email provider yet) creates accounts verified, sends no verification email and logs a warning at boot |
 | `EMAIL_TOKEN_TTL` | `30m` | Lifetime of verification links (5 to 60 minutes) |
 | `RESET_TOKEN_TTL` | `15m` | Lifetime of password reset links (5 to 30 minutes) |
 | `ENCRYPTION_KEYS` | (required) | AES-256 keys (32 bytes) as `kid:base64` pairs, comma-separated (`make secrets`); never the CSRF or JWT keys |

@@ -298,6 +298,61 @@ func TestLoginFailuresAreGeneric(t *testing.T) {
 	assert.Empty(t, h.sessions.byID)
 }
 
+// withoutEmailVerification turns AUTH_EMAIL_VERIFICATION off.
+func (h *harness) withoutEmailVerification() *harness {
+	h.o.SkipEmailVerification = true
+	return h
+}
+
+func TestRegisterWithoutEmailVerificationCreatesAVerifiedAccount(t *testing.T) {
+	h := newHarness().withoutEmailVerification()
+	assert.False(t, h.EmailVerificationRequired())
+	require.NoError(t, h.Register(ctx, registerInput(), client))
+
+	u := h.users.only()
+	require.True(t, u.EmailVerified())
+	assert.Equal(t, u.CreatedAt, *u.EmailVerifiedAt)
+	assert.Empty(t, h.mail.sent, "no verification email")
+	assert.Empty(t, h.authTokens.byHash, "no verification token")
+	assert.Equal(t, []audit.Event{audit.EventRegister}, h.audit.events())
+
+	tokens := h.login(t)
+	assert.NotEmpty(t, tokens.AccessToken, "signs in right after signing up")
+}
+
+func TestRegisterWithoutEmailVerificationStillWarnsTheOwnerOfATakenAddress(t *testing.T) {
+	h := newHarness().withoutEmailVerification()
+	require.NoError(t, h.Register(ctx, registerInput(), client))
+	require.NoError(t, h.Register(ctx, registerInput(), client), "same answer as a new address")
+
+	require.Len(t, h.mail.sent, 1)
+	assert.Equal(t, email.TemplateRegisterAttempt, h.mail.sent[0].Template)
+}
+
+func TestLoginWithoutEmailVerificationLetsUnverifiedAccountsIn(t *testing.T) {
+	h := newHarness()
+	assert.True(t, h.EmailVerificationRequired())
+	require.NoError(t, h.Register(ctx, registerInput(), client), "created while verification was on")
+	require.False(t, h.users.only().EmailVerified())
+
+	h.withoutEmailVerification()
+	tokens := h.login(t)
+	assert.NotEmpty(t, tokens.AccessToken)
+	assert.Zero(t, h.metrics.logins["unverified"])
+	_, err := h.Login(ctx, LoginInput{Email: "ana@example.com", Password: "wrong password!"}, client)
+	assert.ErrorIs(t, err, ErrInvalidCredentials)
+}
+
+func TestResendVerificationWithoutEmailVerificationSendsNothing(t *testing.T) {
+	h := newHarness()
+	require.NoError(t, h.Register(ctx, registerInput(), client))
+	h.withoutEmailVerification()
+
+	require.NoError(t, h.ResendVerification(ctx, "ana@example.com", client))
+	assert.Len(t, h.mail.sent, 1, "only the first link, from before")
+	assert.NotEmpty(t, fieldsOf(t, h.ResendVerification(ctx, "nope", client)), "input is still checked")
+}
+
 func TestLoginRequiresAVerifiedEmail(t *testing.T) {
 	h := newHarness()
 	require.NoError(t, h.Register(ctx, registerInput(), client))

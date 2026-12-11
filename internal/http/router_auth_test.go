@@ -24,6 +24,7 @@ import (
 type okAuth struct{}
 
 func (okAuth) Register(context.Context, authuc.RegisterInput, authuc.Client) error { return nil }
+func (okAuth) EmailVerificationRequired() bool                                     { return true }
 func (okAuth) VerifyEmail(context.Context, string, authuc.Client) error            { return nil }
 func (okAuth) ResendVerification(context.Context, string, authuc.Client) error     { return nil }
 func (okAuth) ForgotPassword(context.Context, string, authuc.Client) error         { return nil }

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Monthra API
-  version: 0.18.0
+  version: 0.19.0
   description: |
     Personal finance API: expenses, income, investments and Open Finance connections.
 
@@ -31,7 +31,10 @@ info:
       `{APP_PUBLIC_URL}/verify-email#token=…`. The token is in the URL fragment, so it never
       reaches a server log. The app reads it and calls `POST /api/v1/auth/verify-email`.
       Links last 30 minutes and work once.
-    - `POST /api/v1/auth/login` needs a verified email. Wrong addresses and wrong passwords
+    - With `AUTH_EMAIL_VERIFICATION=false` (a deployment with no email provider yet) accounts
+      are created verified, no link is sent, and the register answer says
+      `emailVerificationRequired: false`: the client can log in at once.
+    - `POST /api/v1/auth/login` needs a verified email (unless verification is off). Wrong addresses and wrong passwords
       get the same `invalid_credentials` answer. After repeated failures the address (or IP)
       is locked for 1 minute, doubling up to 15 (`429 rate_limited` with `Retry-After`). When
       a captcha is enabled, `captcha_required` asks for a Cloudflare Turnstile token in
@@ -457,7 +460,9 @@ paths:
       summary: Sign up
       description: |
         Creates an unverified account and emails a verification link. Always `202` for valid
-        input. If the address is taken, its owner gets a "someone tried to sign up" email
+        input, with the same body whether or not the address was taken. When the server runs
+        with `AUTH_EMAIL_VERIFICATION=false` the account is created verified, no link is sent
+        and `emailVerificationRequired` is `false`, so the client logs in right away. If the address is taken, its owner gets a "someone tried to sign up" email
         instead, and the existing account is untouched. The password must have 10 to 1024
         characters and must not appear in known breaches (`breached`).
       operationId: register
@@ -469,7 +474,11 @@ paths:
               $ref: "#/components/schemas/RegisterRequest"
       responses:
         "202":
-          description: Accepted; check the inbox.
+          description: Accepted; check the inbox when `emailVerificationRequired` is true.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisterResponse"
         "403":
           $ref: "#/components/responses/AuthForbidden"
         "415":
@@ -2983,6 +2992,14 @@ components:
           schema:
             $ref: "#/components/schemas/Problem"
   schemas:
+    RegisterResponse:
+      type: object
+      additionalProperties: false
+      required: [emailVerificationRequired]
+      properties:
+        emailVerificationRequired:
+          type: boolean
+          description: False when the server runs without email verification; log in at once.
     RegisterRequest:
       type: object
       additionalProperties: false
