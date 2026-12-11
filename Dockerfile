@@ -1,11 +1,15 @@
 # syntax=docker/dockerfile:1
 
+# No BuildKit cache mounts: Railway refuses a cache mount without its own
+# id format (s/<service id>-<path>). The modules live in the base layer,
+# cached by go.mod and go.sum.
+
 # Base: Go toolchain and module cache, shared by every stage.
 FROM golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968 AS base
 WORKDIR /src
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod go mod download
+RUN go mod download
 
 # Dev: hot reload with air; the source is bind-mounted by docker compose.
 FROM base AS dev
@@ -17,9 +21,7 @@ CMD ["air", "-c", ".air.toml"]
 FROM base AS build
 ARG VERSION=dev
 COPY . .
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/api ./cmd/api
+RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/api ./cmd/api
 
 # Runtime: distroless, no shell, non-root.
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime
