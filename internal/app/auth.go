@@ -146,7 +146,12 @@ func newAuth(cfg config.Config, logger *slog.Logger, metrics *observability.Metr
 		Lockout:       auth.DefaultLockoutPolicy,
 		RefreshGrace:  refreshGrace(cfg.Auth.RefreshReuseGrace),
 		Logger:        logger,
+
+		SkipEmailVerification: !cfg.Auth.EmailVerification,
 	})
+	if !cfg.Auth.EmailVerification {
+		logger.Warn("email verification is off (AUTH_EMAIL_VERIFICATION=false): new accounts are created verified and unverified accounts can log in")
+	}
 
 	profiles := profile.NewService(users, locales, profile.Options{Logger: logger})
 

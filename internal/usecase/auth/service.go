@@ -63,7 +63,11 @@ type Options struct {
 	Lockout   core.LockoutPolicy
 	// RefreshGrace defaults to DefaultRefreshGrace; a negative value disables it.
 	RefreshGrace time.Duration
-	Logger       *slog.Logger
+	// SkipEmailVerification creates accounts verified, sends no verification
+	// email and lets unverified accounts log in (AUTH_EMAIL_VERIFICATION=false,
+	// for a deployment with no email provider yet).
+	SkipEmailVerification bool
+	Logger                *slog.Logger
 	// Now defaults to time.Now.
 	Now func() time.Time
 }
@@ -87,6 +91,10 @@ func NewService(d Deps, o Options) *Service {
 	}
 	return &Service{Deps: d, o: o}
 }
+
+// EmailVerificationRequired tells clients whether a new account must confirm
+// its address before logging in.
+func (s *Service) EmailVerificationRequired() bool { return !s.o.SkipEmailVerification }
 
 // Client describes where a request comes from.
 type Client struct {
@@ -175,7 +183,12 @@ func (s *Service) Register(ctx context.Context, in RegisterInput, c Client) erro
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
-	user, err := s.Users.Create(ctx, domain.NewUser(name, addr, hash, c.Locale, s.o.Now()))
+	newUser := domain.NewUser(name, addr, hash, c.Locale, s.o.Now())
+	if s.o.SkipEmailVerification {
+		verifiedAt := newUser.CreatedAt
+		newUser.EmailVerifiedAt = &verifiedAt
+	}
+	user, err := s.Users.Create(ctx, newUser)
 	if errors.Is(err, domain.ErrEmailTaken) {
 		s.Mailer.Send(ctx, email.Message{To: addr, Locale: c.Locale, Template: email.TemplateRegisterAttempt, Link: s.o.AppURL.Join("/forgot-password")})
 		return nil
@@ -184,6 +197,9 @@ func (s *Service) Register(ctx context.Context, in RegisterInput, c Client) erro
 		return fmt.Errorf("create user: %w", err)
 	}
 	s.record(ctx, audit.EventRegister, user.ID, "", c, "")
+	if s.o.SkipEmailVerification {
+		return nil
+	}
 	return s.sendVerification(ctx, user, c.Locale)
 }
 
@@ -224,6 +240,9 @@ func (s *Service) ResendVerification(ctx context.Context, rawEmail string, c Cli
 	}
 	if err := s.takeMailBudget(ctx, addr); err != nil {
 		return err
+	}
+	if s.o.SkipEmailVerification {
+		return nil
 	}
 	u, err := s.Users.ByEmail(ctx, addr)
 	if errors.Is(err, domain.ErrNotFound) {
@@ -291,7 +310,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput, c Client) (LoginResu
 	if !ok {
 		return LoginResult{}, s.loginFailed(ctx, emailKey, ip, u.ID, c, reasonWrongPassword)
 	}
-	if !u.EmailVerified() {
+	if !u.EmailVerified() && !s.o.SkipEmailVerification {
 		s.Metrics.Login(resultUnverified)
 		return LoginResult{}, ErrEmailNotVerified
 	}
